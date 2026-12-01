@@ -1,0 +1,34 @@
+{
+  "broker_500_plans_200_rows_ms": {
+    "p50": 0.1607,
+    "p95": 0.1805,
+    "p99": 0.2006
+  },
+  "cas_spill_events": 5,
+  "linear_regex_4096_torture": [
+    {
+      "matched": true,
+      "pattern": "(a+)+$",
+      "us_2048": 14.46,
+      "us_4096": 0.11
+    },
+    {
+      "matched": false,
+      "pattern": "\\w*\\w?\\w?x",
+      "us_2048": 21.54,
+      "us_4096": 6.39
+    },
+    {
+      "matched": false,
+      "pattern": ".*a?a?a?a?a?a?a?a?x",
+      "us_2048": 9.14,
+      "us_4096": 6.35
+    }
+  ],
+  "pipeline_20k_join_sort_spillover_ms": 68.496,
+  "sgie_1000_tools": {
+    "median_ms": 0.8985,
+    "recall_at_5_pct": 100.0
+  },
+  "toctou_20_thread_wins": 1
+}

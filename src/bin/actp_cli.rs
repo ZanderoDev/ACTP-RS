@@ -1,0 +1,106 @@
+use actp_rs::{ACTPBroker, IntegrityLevel, ReaderSet, RiskLevel, ToolSpec};
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+
+fn build_demo_broker(caller: &str) -> ACTPBroker {
+    let mut broker = ACTPBroker::new(caller);
+    broker.register_tool(ToolSpec::read_only(
+        "logs.query",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |_args| {
+            Ok(json!([
+                {"id": 1, "svc": "auth", "level": "INFO", "latency_ms": 12},
+                {"id": 2, "svc": "pay", "level": "ERROR", "latency_ms": 840},
+                {"id": 3, "svc": "pay", "level": "ERROR", "latency_ms": 620},
+                {"id": 4, "svc": "api", "level": "WARN", "latency_ms": 210}
+            ]))
+        },
+    ));
+    broker.register_tool(
+        ToolSpec::read_only(
+            "tickets.create",
+            IntegrityLevel::Trusted,
+            ReaderSet::Public,
+            |args| {
+                Ok(json!({
+                    "ticket_id": "TCK-1001",
+                    "summary": args.get("summary").cloned().unwrap_or(Value::Null)
+                }))
+            },
+        )
+        .with_risk(RiskLevel::LowWrite)
+        .with_arg_schema(vec!["summary"], vec![("summary", "string")]),
+    );
+    broker
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
+        println!("actp-cli — Pure Rust ACTP-IR Broker CLI");
+        println!("Usage:");
+        println!("  actp-cli --plan '<ACTP-IR plan>' [--caller <principal>]");
+        println!("  echo '{{\"plan\":\"...\"}}' | actp-cli --stdio");
+        return;
+    }
+
+    let mut caller = "internal_ops".to_string();
+    let mut plan_arg: Option<String> = None;
+    let mut stdio_mode = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--caller" if i + 1 < args.len() => {
+                caller = args[i + 1].clone();
+                i += 2;
+            }
+            "--plan" if i + 1 < args.len() => {
+                plan_arg = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--stdio" => {
+                stdio_mode = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+
+    let broker = build_demo_broker(&caller);
+
+    if let Some(plan) = plan_arg {
+        let out = broker.run(&plan);
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        return;
+    }
+
+    if stdio_mode {
+        let stdin = io::stdin();
+        let mut stdout = io::stdout();
+        for line in stdin.lock().lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let req: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(stdout, "{}", json!({"ok": false, "code": "INVALID_JSON", "error": e.to_string()}));
+                    let _ = stdout.flush();
+                    continue;
+                }
+            };
+            let plan = req.get("plan").and_then(Value::as_str).unwrap_or("");
+            let out = broker.run(plan);
+            let _ = writeln!(stdout, "{}", serde_json::to_string(&out).unwrap());
+            let _ = stdout.flush();
+        }
+        return;
+    }
+
+    let default_plan = r#"t = logs.query(); f = t | filter(level == "ERROR" and latency_ms > 500); return f | count()"#;
+    let out = broker.run(default_plan);
+    println!("{}", serde_json::to_string_pretty(&out).unwrap());
+}

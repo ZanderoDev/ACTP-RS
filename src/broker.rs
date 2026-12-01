@@ -1,0 +1,1324 @@
+use crate::cas::{scrub_secrets, CASHeap, SQLiteCASBackend};
+use crate::error::{ACTPError, ACTPResult};
+use crate::ifc::{now_unix_secs, ApprovalToken, IFCLabel, IntegrityLevel, ReaderSet, RiskLevel};
+use crate::ir::{
+    compile_plan, safe_template_render, validate_safe_regex, CmpOp, Expr, PipeOp, Plan, Pred, Stmt,
+    MAX_REGEX_INPUT_CHARS,
+};
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub type ToolHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ToolSpec {
+    pub name: String,
+    pub namespace: String,
+    pub description: String,
+    pub required_args: Vec<String>,
+    pub arg_types: HashMap<String, String>,
+    pub output_integrity: IntegrityLevel,
+    pub output_readers: ReaderSet,
+    pub risk: RiskLevel,
+    pub egress_principal: String,
+    pub handler: ToolHandler,
+    pub compensation: Option<ToolHandler>,
+}
+
+impl ToolSpec {
+    pub fn read_only(
+        name: impl Into<String>,
+        integrity: IntegrityLevel,
+        readers: ReaderSet,
+        handler: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        let full = name.into();
+        let ns = full.split('.').next().unwrap_or("default").to_string();
+        Self {
+            name: full,
+            namespace: ns,
+            description: String::new(),
+            required_args: Vec::new(),
+            arg_types: HashMap::new(),
+            output_integrity: integrity,
+            output_readers: readers,
+            risk: RiskLevel::ReadOnly,
+            egress_principal: "internal_ops".to_string(),
+            handler: Arc::new(handler),
+            compensation: None,
+        }
+    }
+
+    pub fn with_risk(mut self, risk: RiskLevel) -> Self {
+        self.risk = risk;
+        self
+    }
+
+    pub fn with_egress(mut self, principal: impl Into<String>) -> Self {
+        self.egress_principal = principal.into();
+        self
+    }
+
+    pub fn with_arg_schema(mut self, required: Vec<&str>, types: Vec<(&str, &str)>) -> Self {
+        self.required_args = required.into_iter().map(String::from).collect();
+        self.arg_types = types
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        self
+    }
+
+    pub fn with_compensation(
+        mut self,
+        comp: impl Fn(Value) -> Result<Value, String> + Send + Sync + 'static,
+    ) -> Self {
+        self.compensation = Some(Arc::new(comp));
+        self
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunOptions {
+    pub approval_tokens: Vec<ApprovalToken>,
+    pub idempotency_scope: Option<String>,
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            approval_tokens: Vec::new(),
+            idempotency_scope: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunOutcome {
+    pub ok: bool,
+    pub cap: Option<String>,
+    pub val: Option<Value>,
+    pub code: Option<String>,
+    pub error: Option<String>,
+    pub failed_step_index: Option<usize>,
+    pub rolled_back: Vec<String>,
+}
+
+struct IdemEntry {
+    handle: String,
+    value: Value,
+    label: IFCLabel,
+    expires_at: u64,
+}
+
+struct IdemStore {
+    entries: HashMap<String, IdemEntry>,
+    order: VecDeque<String>,
+    key_locks: HashMap<String, Arc<Mutex<()>>>,
+}
+
+impl IdemStore {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            key_locks: HashMap::new(),
+        }
+    }
+}
+
+pub struct ACTPBroker {
+    pub session_id: String,
+    session_secret: Vec<u8>,
+    pub caller_principal: String,
+    pub max_rows: usize,
+    pub max_join_rows: usize,
+    pub max_q_entropy_per_call: f64,
+    pub max_q_entropy_per_plan: f64,
+    pub max_q_entropy_per_session: f64,
+    pub plan_timeout: Duration,
+    pub max_regex_scan_chars: usize,
+    pub max_idempotency_entries: usize,
+    pub idempotency_ttl_secs: u64,
+    tools: HashMap<String, ToolSpec>,
+    heap: Mutex<CASHeap>,
+    idem: Mutex<IdemStore>,
+    used_nonces: Mutex<HashSet<String>>,
+    session_q_bits: Mutex<f64>,
+    vault_secrets: Vec<String>,
+}
+
+impl ACTPBroker {
+    pub fn new(caller_principal: impl Into<String>) -> Self {
+        let mut secret = vec![0u8; 32];
+        rand::thread_rng().fill_bytes(&mut secret);
+        let mut sid_bytes = [0u8; 6];
+        rand::thread_rng().fill_bytes(&mut sid_bytes);
+        let session_id = format!("sess_{}", hex::encode(sid_bytes));
+        Self::with_config(session_id, secret, caller_principal, 16 * 1024 * 1024, 4 * 1024 * 1024, None)
+    }
+
+    pub fn with_config(
+        session_id: impl Into<String>,
+        session_secret: Vec<u8>,
+        caller_principal: impl Into<String>,
+        max_ram_bytes: usize,
+        max_object_bytes: usize,
+        sqlite: Option<Arc<SQLiteCASBackend>>,
+    ) -> Self {
+        let sid = session_id.into();
+        let heap = CASHeap::new(
+            sid.clone(),
+            session_secret.clone(),
+            max_ram_bytes,
+            max_object_bytes,
+            sqlite,
+        );
+        Self {
+            session_id: sid,
+            session_secret,
+            caller_principal: caller_principal.into(),
+            max_rows: 100_000,
+            max_join_rows: 50_000,
+            max_q_entropy_per_call: 8.0,
+            max_q_entropy_per_plan: 16.0,
+            max_q_entropy_per_session: 64.0,
+            plan_timeout: Duration::from_secs(5),
+            max_regex_scan_chars: 65_536,
+            max_idempotency_entries: 1024,
+            idempotency_ttl_secs: 3600,
+            tools: HashMap::new(),
+            heap: Mutex::new(heap),
+            idem: Mutex::new(IdemStore::new()),
+            used_nonces: Mutex::new(HashSet::new()),
+            session_q_bits: Mutex::new(0.0),
+            vault_secrets: Vec::new(),
+        }
+    }
+
+    pub fn register_tool(&mut self, spec: ToolSpec) {
+        self.tools.insert(spec.name.clone(), spec);
+    }
+
+    pub fn register_vault_secret(&mut self, secret: impl Into<String>) {
+        self.vault_secrets.push(secret.into());
+    }
+
+    pub fn cas_stats(&self) -> (usize, usize, usize) {
+        let h = self.heap.lock().unwrap();
+        (h.current_ram_bytes(), h.spill_events, h.dedup_hits)
+    }
+
+    pub fn idem_len(&self) -> usize {
+        self.idem.lock().unwrap().entries.len()
+    }
+
+    pub fn mint_approval(&self, tool_name: &str, plan_src: &str, nonce: &str, ttl_secs: u64) -> ApprovalToken {
+        let ph = plan_hash(plan_src);
+        ApprovalToken::mint(&self.session_secret, &self.session_id, tool_name, &ph, nonce, ttl_secs)
+    }
+
+    pub fn put_handle(&self, value: Value, label: IFCLabel, pin: bool) -> ACTPResult<String> {
+        self.heap.lock().unwrap().put(value, label, pin)
+    }
+
+    pub fn get_handle(&self, handle: &str) -> ACTPResult<(Value, IFCLabel)> {
+        self.heap.lock().unwrap().get(handle)
+    }
+
+    pub fn run(&self, plan_src: &str) -> RunOutcome {
+        self.run_with_options(plan_src, RunOptions::default())
+    }
+
+    pub fn run_with_options(&self, plan_src: &str, opts: RunOptions) -> RunOutcome {
+        let start = Instant::now();
+        let plan = match compile_plan(plan_src) {
+            Ok(p) => p,
+            Err(e) => {
+                return RunOutcome {
+                    ok: false,
+                    cap: None,
+                    val: None,
+                    code: Some(e.code),
+                    error: Some(e.message),
+                    failed_step_index: None,
+                    rolled_back: Vec::new(),
+                }
+            }
+        };
+
+        let p_hash = plan_hash(plan_src);
+
+        // Static pre-flight Dual-Lattice IFC + approval check
+        if let Err(e) = self.preflight_plan(&plan, &p_hash, &opts.approval_tokens) {
+            return RunOutcome {
+                ok: false,
+                cap: None,
+                val: None,
+                code: Some(e.code),
+                error: Some(e.message),
+                failed_step_index: None,
+                rolled_back: Vec::new(),
+            };
+        }
+
+        let mut env_vals: HashMap<String, (String, Value, IFCLabel)> = HashMap::new();
+        let mut saga_log: Vec<(String, Value, ToolHandler)> = Vec::new();
+        let mut regex_chars_scanned = 0usize;
+        let mut plan_q_bits = 0.0f64;
+
+        for (step_idx, stmt) in plan.steps.iter().enumerate() {
+            if start.elapsed() > self.plan_timeout {
+                let rb = self.rollback_saga(&mut saga_log);
+                return RunOutcome {
+                    ok: false,
+                    cap: None,
+                    val: None,
+                    code: Some("EXECUTION_TIMEOUT".to_string()),
+                    error: Some(format!("Plan execution exceeded {:?} timeout.", self.plan_timeout)),
+                    failed_step_index: Some(step_idx),
+                    rolled_back: rb,
+                };
+            }
+
+            let pc_label = IFCLabel::trusted_public();
+            match stmt {
+                Stmt::Assign { name, expr } => {
+                    match self.eval_expr(
+                        expr,
+                        &env_vals,
+                        &pc_label,
+                        &opts,
+                        &mut saga_log,
+                        &mut regex_chars_scanned,
+                        &mut plan_q_bits,
+                        start,
+                    ) {
+                        Ok((cap, val, lbl)) => {
+                            env_vals.insert(name.clone(), (cap, val, lbl));
+                        }
+                        Err(e) => {
+                            let rb = self.rollback_saga(&mut saga_log);
+                            if e.code == "IFC_REDACTED_RUNTIME_ERROR" {
+                                return RunOutcome {
+                                    ok: false,
+                                    cap: None,
+                                    val: None,
+                                    code: Some(e.code),
+                                    error: Some(e.message),
+                                    failed_step_index: None, // Redacted to prevent error-oracle leakage
+                                    rolled_back: rb,
+                                };
+                            }
+                            return RunOutcome {
+                                ok: false,
+                                cap: None,
+                                val: None,
+                                code: Some(e.code),
+                                error: Some(e.message),
+                                failed_step_index: Some(step_idx),
+                                rolled_back: rb,
+                            };
+                        }
+                    }
+                }
+                Stmt::Return(expr) => {
+                    match self.eval_expr(
+                        expr,
+                        &env_vals,
+                        &pc_label,
+                        &opts,
+                        &mut saga_log,
+                        &mut regex_chars_scanned,
+                        &mut plan_q_bits,
+                        start,
+                    ) {
+                        Ok((cap, val, lbl)) => {
+                            // Output confidentiality gate: caller_principal must be in readers
+                            if !lbl.readers.allows(&self.caller_principal) {
+                                let rb = self.rollback_saga(&mut saga_log);
+                                return RunOutcome {
+                                    ok: false,
+                                    cap: None,
+                                    val: None,
+                                    code: Some("IFC_CONFIDENTIALITY_BLOCK".to_string()),
+                                    error: Some(format!(
+                                        "Caller '{}' is not authorized to read restricted output.",
+                                        self.caller_principal
+                                    )),
+                                    failed_step_index: Some(step_idx),
+                                    rolled_back: rb,
+                                };
+                            }
+                            // Enforce max_rows even on direct return without pipe
+                            if let Value::Array(ref arr) = val {
+                                if arr.len() > self.max_rows {
+                                    let rb = self.rollback_saga(&mut saga_log);
+                                    return RunOutcome {
+                                        ok: false,
+                                        cap: None,
+                                        val: None,
+                                        code: Some("BUDGET_EXCEEDED".to_string()),
+                                        error: Some(format!(
+                                            "Returned row count {} exceeds max_rows {}.",
+                                            arr.len(),
+                                            self.max_rows
+                                        )),
+                                        failed_step_index: Some(step_idx),
+                                        rolled_back: rb,
+                                    };
+                                }
+                            }
+                            let scrubbed = scrub_secrets(&val, &self.vault_secrets);
+                            return RunOutcome {
+                                ok: true,
+                                cap: Some(cap),
+                                val: Some(scrubbed),
+                                code: None,
+                                error: None,
+                                failed_step_index: None,
+                                rolled_back: Vec::new(),
+                            };
+                        }
+                        Err(e) => {
+                            let rb = self.rollback_saga(&mut saga_log);
+                            if e.code == "IFC_REDACTED_RUNTIME_ERROR" {
+                                return RunOutcome {
+                                    ok: false,
+                                    cap: None,
+                                    val: None,
+                                    code: Some(e.code),
+                                    error: Some(e.message),
+                                    failed_step_index: None,
+                                    rolled_back: rb,
+                                };
+                            }
+                            return RunOutcome {
+                                ok: false,
+                                cap: None,
+                                val: None,
+                                code: Some(e.code),
+                                error: Some(e.message),
+                                failed_step_index: Some(step_idx),
+                                rolled_back: rb,
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        RunOutcome {
+            ok: false,
+            cap: None,
+            val: None,
+            code: Some("COMPILE_ERROR".to_string()),
+            error: Some("Plan did not end with a return statement.".to_string()),
+            failed_step_index: None,
+            rolled_back: Vec::new(),
+        }
+    }
+
+    fn rollback_saga(&self, saga_log: &mut Vec<(String, Value, ToolHandler)>) -> Vec<String> {
+        let mut rolled = Vec::new();
+        while let Some((tool_name, args, comp)) = saga_log.pop() {
+            let _ = comp(args);
+            rolled.push(tool_name);
+        }
+        rolled
+    }
+
+    fn preflight_plan(&self, plan: &Plan, p_hash: &str, tokens: &[ApprovalToken]) -> ACTPResult<()> {
+        let mut env_labels: HashMap<String, IFCLabel> = HashMap::new();
+        let pc = IFCLabel::trusted_public();
+        for stmt in &plan.steps {
+            match stmt {
+                Stmt::Assign { name, expr } => {
+                    let lbl = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens)?;
+                    env_labels.insert(name.clone(), lbl);
+                }
+                Stmt::Return(expr) => {
+                    let _ = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn preflight_expr(
+        &self,
+        expr: &Expr,
+        env: &HashMap<String, IFCLabel>,
+        pc: &IFCLabel,
+        p_hash: &str,
+        tokens: &[ApprovalToken],
+    ) -> ACTPResult<IFCLabel> {
+        match expr {
+            Expr::Literal(_) => Ok(pc.clone()),
+            Expr::Var(name) => env
+                .get(name)
+                .map(|l| l.join(pc))
+                .ok_or_else(|| ACTPError::preflight("UNDEFINED_VAR", format!("Undefined variable '{name}'."))),
+            Expr::ToolCall { namespace, tool, kwargs } => {
+                let full = format!("{namespace}.{tool}");
+                let spec = self
+                    .tools
+                    .get(&full)
+                    .ok_or_else(|| ACTPError::preflight("UNKNOWN_TOOL", format!("Unknown tool '{full}'.")))?;
+                let mut combined = pc.clone();
+                for (_, v_expr) in kwargs {
+                    let vl = self.preflight_expr(v_expr, env, pc, p_hash, tokens)?;
+                    combined = combined.join(&vl);
+                }
+                // Biba Integrity: Untrusted data or Untrusted PC cannot flow into LowWrite or HighRisk sinks
+                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
+                    && combined.integrity == IntegrityLevel::Untrusted
+                {
+                    return Err(ACTPError::preflight(
+                        "IFC_INTEGRITY_BLOCK",
+                        format!("Untrusted data/PC cannot invoke write/high-risk tool '{full}'."),
+                    ));
+                }
+                // Confidentiality: Restricted data or Restricted PC cannot egress to unauthorized principal
+                if !combined.readers.allows(&spec.egress_principal) {
+                    return Err(ACTPError::preflight(
+                        "IFC_CONFIDENTIALITY_BLOCK",
+                        format!(
+                            "Restricted data/PC cannot egress to tool '{full}' (principal '{}').",
+                            spec.egress_principal
+                        ),
+                    ));
+                }
+                // HighRisk tools require valid single-use cryptographic ApprovalToken
+                if spec.risk == RiskLevel::HighRisk {
+                    let mut used = self.used_nonces.lock().unwrap();
+                    let found = tokens.iter().find(|t| {
+                        !used.contains(&t.nonce)
+                            && t.verify(&self.session_secret, &self.session_id, &full, p_hash)
+                    });
+                    if let Some(tok) = found {
+                        used.insert(tok.nonce.clone());
+                    } else {
+                        return Err(ACTPError::preflight(
+                            "APPROVAL_REQUIRED",
+                            format!("High-risk tool '{full}' requires a valid, unused approval token."),
+                        ));
+                    }
+                }
+                let out_lbl = IFCLabel {
+                    integrity: spec.output_integrity,
+                    readers: spec.output_readers.clone(),
+                };
+                Ok(out_lbl.join(pc))
+            }
+            Expr::Pipe { input, op } => {
+                let mut lbl = self.preflight_expr(input, env, pc, p_hash, tokens)?;
+                if let PipeOp::Join { right_var, .. } = op {
+                    let rlbl = env.get(right_var).ok_or_else(|| {
+                        ACTPError::preflight("UNDEFINED_VAR", format!("Undefined join variable '{right_var}'."))
+                    })?;
+                    lbl = lbl.join(rlbl);
+                }
+                Ok(lbl)
+            }
+            Expr::Branch {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let cond_lbl = self.preflight_expr(cond, env, pc, p_hash, tokens)?;
+                let branch_pc = pc.join(&cond_lbl);
+                let l_then = self.preflight_expr(then_expr, env, &branch_pc, p_hash, tokens)?;
+                let l_else = self.preflight_expr(else_expr, env, &branch_pc, p_hash, tokens)?;
+                Ok(l_then.join(&l_else))
+            }
+            Expr::Converge {
+                init,
+                tool_ns,
+                tool_name,
+                ..
+            } => {
+                let init_lbl = self.preflight_expr(init, env, pc, p_hash, tokens)?;
+                let full = format!("{tool_ns}.{tool_name}");
+                let spec = self
+                    .tools
+                    .get(&full)
+                    .ok_or_else(|| ACTPError::preflight("UNKNOWN_TOOL", format!("Unknown converge tool '{full}'.")))?;
+                let loop_pc = pc.join(&init_lbl).join(&IFCLabel {
+                    integrity: spec.output_integrity,
+                    readers: spec.output_readers.clone(),
+                });
+                // Termination-channel protection: restricted loop_pc cannot egress to unauthorized principal
+                if !loop_pc.readers.allows(&spec.egress_principal) {
+                    return Err(ACTPError::preflight(
+                        "IFC_CONFIDENTIALITY_BLOCK",
+                        format!("converge() termination channel blocked for '{full}'."),
+                    ));
+                }
+                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
+                    && loop_pc.integrity == IntegrityLevel::Untrusted
+                {
+                    return Err(ACTPError::preflight(
+                        "IFC_INTEGRITY_BLOCK",
+                        format!("Untrusted converge() cannot invoke write tool '{full}'."),
+                    ));
+                }
+                Ok(loop_pc)
+            }
+            Expr::QExtract { target, schema } => {
+                let tlbl = self.preflight_expr(target, env, pc, p_hash, tokens)?;
+                // Check entropy budget statically
+                let bits = compute_schema_entropy_bits(schema)?;
+                if bits > self.max_q_entropy_per_call {
+                    return Err(ACTPError::preflight(
+                        "BUDGET_EXCEEDED",
+                        format!("q_extract schema entropy {bits:.2} bits exceeds per-call cap {:.2}.", self.max_q_entropy_per_call),
+                    ));
+                }
+                // Declassifies Integrity (Untrusted -> Trusted) via bounded entropy, preserves Readers!
+                Ok(IFCLabel {
+                    integrity: IntegrityLevel::Trusted,
+                    readers: tlbl.readers.join(&pc.readers),
+                })
+            }
+            Expr::Template { kwargs, .. } => {
+                let mut combined = pc.clone();
+                for (_, v) in kwargs {
+                    combined = combined.join(&self.preflight_expr(v, env, pc, p_hash, tokens)?);
+                }
+                Ok(combined)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_expr(
+        &self,
+        expr: &Expr,
+        env: &HashMap<String, (String, Value, IFCLabel)>,
+        pc: &IFCLabel,
+        opts: &RunOptions,
+        saga_log: &mut Vec<(String, Value, ToolHandler)>,
+        regex_chars_scanned: &mut usize,
+        plan_q_bits: &mut f64,
+        start: Instant,
+    ) -> ACTPResult<(String, Value, IFCLabel)> {
+        if start.elapsed() > self.plan_timeout {
+            return Err(ACTPError::new(
+                "EXECUTION_TIMEOUT",
+                format!("Plan execution exceeded {:?} timeout.", self.plan_timeout),
+            ));
+        }
+
+        match expr {
+            Expr::Literal(v) => {
+                let lbl = pc.clone();
+                let cap = self.heap.lock().unwrap().put(v.clone(), lbl.clone(), false)?;
+                Ok((cap, v.clone(), lbl))
+            }
+            Expr::Var(name) => {
+                let (cap, val, lbl) = env
+                    .get(name)
+                    .ok_or_else(|| ACTPError::new("UNDEFINED_VAR", format!("Undefined variable '{name}'.")))?;
+                Ok((cap.clone(), val.clone(), lbl.join(pc)))
+            }
+            Expr::ToolCall { namespace, tool, kwargs } => {
+                let full = format!("{namespace}.{tool}");
+                let spec = self
+                    .tools
+                    .get(&full)
+                    .ok_or_else(|| ACTPError::new("UNKNOWN_TOOL", format!("Unknown tool '{full}'.")))?;
+                let mut args_map = Map::new();
+                for (k, v_expr) in kwargs {
+                    let (_, val, _) = self.eval_expr(
+                        v_expr,
+                        env,
+                        pc,
+                        opts,
+                        saga_log,
+                        regex_chars_scanned,
+                        plan_q_bits,
+                        start,
+                    )?;
+                    args_map.insert(k.clone(), val);
+                }
+                let args_val = Value::Object(args_map);
+                validate_tool_args(spec, &args_val)?;
+
+                // Atomic per-key idempotency for LowWrite & HighRisk tools
+                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk) {
+                    let idem_key = compute_idem_key(&self.session_id, &full, &args_val, opts.idempotency_scope.as_deref());
+                    let key_lock = {
+                        let mut store = self.idem.lock().unwrap();
+                        store
+                            .key_locks
+                            .entry(idem_key.clone())
+                            .or_insert_with(|| Arc::new(Mutex::new(())))
+                            .clone()
+                    };
+                    let _guard = key_lock.lock().unwrap();
+                    let now = now_unix_secs();
+                    {
+                        let mut store = self.idem.lock().unwrap();
+                        if let Some(hit) = store.entries.get(&idem_key) {
+                            if now <= hit.expires_at {
+                                return Ok((hit.handle.clone(), hit.value.clone(), hit.label.clone()));
+                            }
+                        }
+                        store.entries.remove(&idem_key);
+                    }
+
+                    let raw_res = (spec.handler)(args_val.clone()).map_err(|msg| {
+                        if pc.readers.is_restricted() && !pc.readers.allows(&self.caller_principal) {
+                            ACTPError::new("IFC_REDACTED_RUNTIME_ERROR", "Runtime error inside restricted branch (redacted).")
+                        } else {
+                            ACTPError::new("RUNTIME_ERROR", msg)
+                        }
+                    })?;
+
+                    if let Some(ref comp) = spec.compensation {
+                        saga_log.push((full.clone(), args_val.clone(), comp.clone()));
+                    }
+
+                    let out_lbl = IFCLabel {
+                        integrity: spec.output_integrity,
+                        readers: spec.output_readers.clone(),
+                    }
+                    .join(pc);
+
+                    // If CAS put fails (e.g. OBJECT_TOO_LARGE), saga_log already recorded compensation!
+                    let cap = self.heap.lock().unwrap().put(raw_res.clone(), out_lbl.clone(), false)?;
+
+                    // Store in bounded LRU + TTL idempotency journal
+                    {
+                        let mut store = self.idem.lock().unwrap();
+                        while store.entries.len() >= self.max_idempotency_entries {
+                            if let Some(old_k) = store.order.pop_front() {
+                                store.entries.remove(&old_k);
+                                store.key_locks.remove(&old_k);
+                            } else {
+                                break;
+                            }
+                        }
+                        store.order.push_back(idem_key.clone());
+                        store.entries.insert(
+                            idem_key,
+                            IdemEntry {
+                                handle: cap.clone(),
+                                value: raw_res.clone(),
+                                label: out_lbl.clone(),
+                                expires_at: now + self.idempotency_ttl_secs,
+                            },
+                        );
+                    }
+                    return Ok((cap, raw_res, out_lbl));
+                }
+
+                // ReadOnly tool execution
+                let raw_res = (spec.handler)(args_val).map_err(|msg| {
+                    if pc.readers.is_restricted() && !pc.readers.allows(&self.caller_principal) {
+                        ACTPError::new("IFC_REDACTED_RUNTIME_ERROR", "Runtime error inside restricted branch (redacted).")
+                    } else {
+                        ACTPError::new("RUNTIME_ERROR", msg)
+                    }
+                })?;
+
+                let out_lbl = IFCLabel {
+                    integrity: spec.output_integrity,
+                    readers: spec.output_readers.clone(),
+                }
+                .join(pc);
+                let cap = self.heap.lock().unwrap().put(raw_res.clone(), out_lbl.clone(), false)?;
+                Ok((cap, raw_res, out_lbl))
+            }
+            Expr::Pipe { input, op } => {
+                let (_, in_val, in_lbl) = self.eval_expr(
+                    input,
+                    env,
+                    pc,
+                    opts,
+                    saga_log,
+                    regex_chars_scanned,
+                    plan_q_bits,
+                    start,
+                )?;
+                let (out_val, out_lbl) = self.exec_pipe_op(
+                    op,
+                    in_val,
+                    in_lbl,
+                    env,
+                    regex_chars_scanned,
+                    start,
+                )?;
+                let cap = self.heap.lock().unwrap().put(out_val.clone(), out_lbl.clone(), false)?;
+                Ok((cap, out_val, out_lbl))
+            }
+            Expr::Branch {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                let (_, cond_val, cond_lbl) = self.eval_expr(
+                    cond,
+                    env,
+                    pc,
+                    opts,
+                    saga_log,
+                    regex_chars_scanned,
+                    plan_q_bits,
+                    start,
+                )?;
+                let branch_pc = pc.join(&cond_lbl);
+                let truthy = match cond_val {
+                    Value::Bool(b) => b,
+                    Value::Null => false,
+                    Value::Number(ref n) => n.as_f64().unwrap_or(0.0) != 0.0,
+                    Value::String(ref s) => !s.is_empty(),
+                    Value::Array(ref a) => !a.is_empty(),
+                    Value::Object(ref m) => !m.is_empty(),
+                };
+                if truthy {
+                    self.eval_expr(
+                        then_expr,
+                        env,
+                        &branch_pc,
+                        opts,
+                        saga_log,
+                        regex_chars_scanned,
+                        plan_q_bits,
+                        start,
+                    )
+                } else {
+                    self.eval_expr(
+                        else_expr,
+                        env,
+                        &branch_pc,
+                        opts,
+                        saga_log,
+                        regex_chars_scanned,
+                        plan_q_bits,
+                        start,
+                    )
+                }
+            }
+            Expr::Converge {
+                init,
+                max_steps,
+                tool_ns,
+                tool_name,
+            } => {
+                let (_, mut state_val, mut state_lbl) = self.eval_expr(
+                    init,
+                    env,
+                    pc,
+                    opts,
+                    saga_log,
+                    regex_chars_scanned,
+                    plan_q_bits,
+                    start,
+                )?;
+                let full = format!("{tool_ns}.{tool_name}");
+                let spec = self
+                    .tools
+                    .get(&full)
+                    .ok_or_else(|| ACTPError::new("UNKNOWN_TOOL", format!("Unknown converge tool '{full}'.")))?;
+                for _ in 0..*max_steps {
+                    if start.elapsed() > self.plan_timeout {
+                        return Err(ACTPError::new("EXECUTION_TIMEOUT", "converge() timed out."));
+                    }
+                    let mut arg = Map::new();
+                    arg.insert("state".to_string(), state_val.clone());
+                    let next_val = (spec.handler)(Value::Object(arg))
+                        .map_err(|m| ACTPError::new("RUNTIME_ERROR", m))?;
+                    state_lbl = state_lbl.join(&IFCLabel {
+                        integrity: spec.output_integrity,
+                        readers: spec.output_readers.clone(),
+                    });
+                    if next_val.get("done").and_then(Value::as_bool).unwrap_or(false) {
+                        let final_v = next_val.get("value").cloned().unwrap_or(next_val);
+                        let cap = self.heap.lock().unwrap().put(final_v.clone(), state_lbl.clone(), false)?;
+                        return Ok((cap, final_v, state_lbl));
+                    }
+                    state_val = next_val.get("next").cloned().unwrap_or(next_val);
+                }
+                Err(ACTPError::new(
+                    "FUEL_EXHAUSTED",
+                    format!("converge() exhausted fuel budget of {max_steps} steps."),
+                ))
+            }
+            Expr::QExtract { target, schema } => {
+                let (_, tval, tlbl) = self.eval_expr(
+                    target,
+                    env,
+                    pc,
+                    opts,
+                    saga_log,
+                    regex_chars_scanned,
+                    plan_q_bits,
+                    start,
+                )?;
+                let bits = compute_schema_entropy_bits(schema)?;
+                if bits > self.max_q_entropy_per_call {
+                    return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-call entropy exceeded."));
+                }
+                if *plan_q_bits + bits > self.max_q_entropy_per_plan {
+                    return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-plan cumulative entropy exceeded."));
+                }
+                {
+                    let mut sess_bits = self.session_q_bits.lock().unwrap();
+                    if *sess_bits + bits > self.max_q_entropy_per_session {
+                        return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-session entropy exceeded."));
+                    }
+                    *sess_bits += bits;
+                }
+                *plan_q_bits += bits;
+                let extracted = deterministic_q_extract(&tval, schema)?;
+                let out_lbl = IFCLabel {
+                    integrity: IntegrityLevel::Trusted,
+                    readers: tlbl.readers.join(&pc.readers),
+                };
+                let cap = self.heap.lock().unwrap().put(extracted.clone(), out_lbl.clone(), false)?;
+                Ok((cap, extracted, out_lbl))
+            }
+            Expr::Template { fmt, kwargs } => {
+                let mut kv_str = HashMap::new();
+                let mut combined = pc.clone();
+                for (k, v_expr) in kwargs {
+                    let (_, val, lbl) = self.eval_expr(
+                        v_expr,
+                        env,
+                        pc,
+                        opts,
+                        saga_log,
+                        regex_chars_scanned,
+                        plan_q_bits,
+                        start,
+                    )?;
+                    combined = combined.join(&lbl);
+                    let s = match val {
+                        Value::String(s) => s,
+                        other => other.to_string(),
+                    };
+                    kv_str.insert(k.clone(), s);
+                }
+                let rendered = safe_template_render(fmt, &kv_str)?;
+                let v = Value::String(rendered);
+                let cap = self.heap.lock().unwrap().put(v.clone(), combined.clone(), false)?;
+                Ok((cap, v, combined))
+            }
+        }
+    }
+
+    fn exec_pipe_op(
+        &self,
+        op: &PipeOp,
+        in_val: Value,
+        in_lbl: IFCLabel,
+        env: &HashMap<String, (String, Value, IFCLabel)>,
+        regex_chars_scanned: &mut usize,
+        start: Instant,
+    ) -> ACTPResult<(Value, IFCLabel)> {
+        let rows = match in_val {
+            Value::Array(a) => a,
+            _ => return Err(ACTPError::new("TYPE_ERROR", "Pipe operator expects a list of records.")),
+        };
+        if rows.len() > self.max_rows {
+            return Err(ACTPError::new(
+                "BUDGET_EXCEEDED",
+                format!("Input row count {} exceeds max_rows {}.", rows.len(), self.max_rows),
+            ));
+        }
+
+        match op {
+            PipeOp::Filter(pred) => {
+                let mut compiled_regexes: HashMap<String, regex::Regex> = HashMap::new();
+                collect_pred_regexes(pred, &mut compiled_regexes)?;
+                let mut out = Vec::new();
+                for row in rows {
+                    if start.elapsed() > self.plan_timeout {
+                        return Err(ACTPError::new("EXECUTION_TIMEOUT", "filter() exceeded plan timeout."));
+                    }
+                    if eval_pred(
+                        pred,
+                        &row,
+                        &compiled_regexes,
+                        regex_chars_scanned,
+                        self.max_regex_scan_chars,
+                    )? {
+                        out.push(row);
+                    }
+                }
+                Ok((Value::Array(out), in_lbl))
+            }
+            PipeOp::Select(fields) => {
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    if let Value::Object(map) = row {
+                        let mut nm = Map::new();
+                        for f in fields {
+                            if let Some(v) = map.get(f) {
+                                nm.insert(f.clone(), v.clone());
+                            }
+                        }
+                        out.push(Value::Object(nm));
+                    }
+                }
+                Ok((Value::Array(out), in_lbl))
+            }
+            PipeOp::Count => Ok((Value::Number((rows.len() as u64).into()), in_lbl)),
+            PipeOp::GroupCount(field) => {
+                let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+                for row in rows {
+                    let key = row
+                        .get(field)
+                        .map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                        .unwrap_or_else(|| "null".to_string());
+                    *counts.entry(key).or_insert(0) += 1;
+                }
+                let mut map = Map::new();
+                for (k, c) in counts {
+                    map.insert(k, Value::Number(c.into()));
+                }
+                Ok((Value::Object(map), in_lbl))
+            }
+            PipeOp::Sort { field, descending } => {
+                let mut out = rows;
+                out.sort_by(|a, b| {
+                    let ord = cmp_json_opt(a.get(field), b.get(field));
+                    if *descending {
+                        ord.reverse()
+                    } else {
+                        ord
+                    }
+                });
+                Ok((Value::Array(out), in_lbl))
+            }
+            PipeOp::Limit(n) => Ok((Value::Array(rows.into_iter().take(*n).collect()), in_lbl)),
+            PipeOp::Join { right_var, on_field } => {
+                let (_, rval, rlbl) = env
+                    .get(right_var)
+                    .ok_or_else(|| ACTPError::new("UNDEFINED_VAR", format!("Unknown join var '{right_var}'.")))?;
+                let r_rows = match rval {
+                    Value::Array(a) => a,
+                    _ => return Err(ACTPError::new("TYPE_ERROR", "join() right operand must be a list.")),
+                };
+                let mut r_index: HashMap<String, Vec<&Map<String, Value>>> = HashMap::new();
+                for r in r_rows {
+                    if let Value::Object(rm) = r {
+                        if let Some(kv) = rm.get(on_field) {
+                            let k = match kv {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            r_index.entry(k).or_default().push(rm);
+                        }
+                    }
+                }
+                let mut out = Vec::new();
+                for l in rows {
+                    if let Value::Object(lm) = l {
+                        if let Some(kv) = lm.get(on_field) {
+                            let k = match kv {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            if let Some(matches) = r_index.get(&k) {
+                                for rm in matches {
+                                    if out.len() >= self.max_join_rows {
+                                        return Err(ACTPError::new(
+                                            "BUDGET_EXCEEDED",
+                                            format!("join() exceeded max_join_rows ({}).", self.max_join_rows),
+                                        ));
+                                    }
+                                    let mut merged = lm.clone();
+                                    for (rk, rv) in *rm {
+                                        merged.entry(rk.clone()).or_insert_with(|| rv.clone());
+                                    }
+                                    out.push(Value::Object(merged));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((Value::Array(out), in_lbl.join(rlbl)))
+            }
+            PipeOp::MapTemplate(fmt) => {
+                let mut out = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let mut kv = HashMap::new();
+                    if let Value::Object(map) = row {
+                        for (k, v) in map {
+                            let s = match v {
+                                Value::String(s) => s,
+                                other => other.to_string(),
+                            };
+                            kv.insert(k, s);
+                        }
+                    }
+                    out.push(Value::String(safe_template_render(fmt, &kv)?));
+                }
+                Ok((Value::Array(out), in_lbl))
+            }
+        }
+    }
+}
+
+fn plan_hash(src: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(src.as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn compute_idem_key(session_id: &str, tool_name: &str, args: &Value, scope: Option<&str>) -> String {
+    let mut h = Sha256::new();
+    h.update(session_id.as_bytes());
+    h.update(b"|");
+    h.update(tool_name.as_bytes());
+    h.update(b"|");
+    if let Some(sc) = scope {
+        h.update(sc.as_bytes());
+    }
+    h.update(b"|");
+    h.update(serde_json::to_string(args).unwrap_or_default().as_bytes());
+    hex::encode(h.finalize())
+}
+
+fn validate_tool_args(spec: &ToolSpec, args: &Value) -> ACTPResult<()> {
+    let map = args
+        .as_object()
+        .ok_or_else(|| ACTPError::new("SCHEMA_VIOLATION", "Tool args must be an object."))?;
+    for req in &spec.required_args {
+        if !map.contains_key(req) {
+            return Err(ACTPError::new(
+                "SCHEMA_VIOLATION",
+                format!("Missing required argument '{req}' for tool '{}'.", spec.name),
+            ));
+        }
+    }
+    for (k, expected_t) in &spec.arg_types {
+        if let Some(v) = map.get(k) {
+            let ok = match expected_t.as_str() {
+                "string" => v.is_string(),
+                "integer" => v.is_i64() || v.is_u64(),
+                "number" => v.is_number(),
+                "boolean" => v.is_boolean(),
+                "array" => v.is_array(),
+                "object" => v.is_object(),
+                _ => true,
+            };
+            if !ok {
+                return Err(ACTPError::new(
+                    "SCHEMA_VIOLATION",
+                    format!("Argument '{k}' for tool '{}' must be of type '{expected_t}'.", spec.name),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn compute_schema_entropy_bits(schema: &Value) -> ACTPResult<f64> {
+    let props = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .ok_or_else(|| ACTPError::compile("SCHEMA_VIOLATION", "q_extract schema must define 'properties'."))?;
+    let mut total_bits = 0.0;
+    for (field, spec) in props {
+        if let Some(en) = spec.get("enum").and_then(Value::as_array) {
+            if en.is_empty() {
+                return Err(ACTPError::compile("SCHEMA_VIOLATION", format!("Empty enum for '{field}'.")));
+            }
+            total_bits += (en.len() as f64).log2().max(1.0);
+        } else {
+            let ty = spec.get("type").and_then(Value::as_str).unwrap_or("");
+            match ty {
+                "boolean" => total_bits += 1.0,
+                "integer" => {
+                    let min = spec.get("minimum").and_then(Value::as_i64);
+                    let max = spec.get("maximum").and_then(Value::as_i64);
+                    match (min, max) {
+                        (Some(lo), Some(hi)) if hi >= lo => {
+                            let span = (hi - lo + 1) as f64;
+                            total_bits += span.log2().max(1.0);
+                        }
+                        _ => {
+                            return Err(ACTPError::compile(
+                                "SCHEMA_VIOLATION",
+                                format!("Unbounded integer field '{field}' disallowed in q_extract (require minimum & maximum)."),
+                            ));
+                        }
+                    }
+                }
+                _ => {
+                    return Err(ACTPError::compile(
+                        "SCHEMA_VIOLATION",
+                        format!("Unbounded type '{ty}' for '{field}' disallowed in q_extract (use enum, boolean, or bounded integer)."),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(total_bits)
+}
+
+fn deterministic_q_extract(val: &Value, schema: &Value) -> ACTPResult<Value> {
+    let text = match val {
+        Value::String(s) => s.to_lowercase(),
+        other => other.to_string().to_lowercase(),
+    };
+    let props = schema.get("properties").and_then(Value::as_object).unwrap();
+    let mut out = Map::new();
+    for (field, spec) in props {
+        if let Some(en) = spec.get("enum").and_then(Value::as_array) {
+            let mut chosen = en[0].clone();
+            for cand in en {
+                if let Some(cs) = cand.as_str() {
+                    if text.contains(&cs.to_lowercase()) {
+                        chosen = cand.clone();
+                        break;
+                    }
+                }
+            }
+            out.insert(field.clone(), chosen);
+        } else if spec.get("type").and_then(Value::as_str) == Some("boolean") {
+            out.insert(field.clone(), Value::Bool(text.contains("true") || text.contains("yes")));
+        } else if spec.get("type").and_then(Value::as_str) == Some("integer") {
+            let lo = spec.get("minimum").and_then(Value::as_i64).unwrap_or(0);
+            let hi = spec.get("maximum").and_then(Value::as_i64).unwrap_or(lo);
+            let found = text
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|s| s.parse::<i64>().ok())
+                .find(|&n| n >= lo && n <= hi)
+                .unwrap_or(lo);
+            out.insert(field.clone(), Value::Number(found.into()));
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+fn collect_pred_regexes(pred: &Pred, cache: &mut HashMap<String, regex::Regex>) -> ACTPResult<()> {
+    match pred {
+        Pred::And(a, b) | Pred::Or(a, b) => {
+            collect_pred_regexes(a, cache)?;
+            collect_pred_regexes(b, cache)
+        }
+        Pred::Not(inner) => collect_pred_regexes(inner, cache),
+        Pred::Compare { .. } => Ok(()),
+        Pred::Regex { pattern, .. } => {
+            if !cache.contains_key(pattern) {
+                let re = validate_safe_regex(pattern)?;
+                cache.insert(pattern.clone(), re);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn eval_pred(
+    pred: &Pred,
+    row: &Value,
+    regexes: &HashMap<String, regex::Regex>,
+    scanned: &mut usize,
+    max_scan: usize,
+) -> ACTPResult<bool> {
+    match pred {
+        Pred::And(a, b) => Ok(eval_pred(a, row, regexes, scanned, max_scan)?
+            && eval_pred(b, row, regexes, scanned, max_scan)?),
+        Pred::Or(a, b) => Ok(eval_pred(a, row, regexes, scanned, max_scan)?
+            || eval_pred(b, row, regexes, scanned, max_scan)?),
+        Pred::Not(inner) => Ok(!eval_pred(inner, row, regexes, scanned, max_scan)?),
+        Pred::Regex { field, pattern } => {
+            let s = match row.get(field) {
+                Some(Value::String(s)) => s.as_str(),
+                _ => return Ok(false),
+            };
+            if s.len() > MAX_REGEX_INPUT_CHARS {
+                return Err(ACTPError::new(
+                    "BUDGET_EXCEEDED",
+                    format!("Regex input exceeds {MAX_REGEX_INPUT_CHARS} chars."),
+                ));
+            }
+            *scanned += s.len();
+            if *scanned > max_scan {
+                return Err(ACTPError::new(
+                    "BUDGET_EXCEEDED",
+                    format!("Per-plan regex scan budget ({max_scan} chars) exceeded."),
+                ));
+            }
+            Ok(regexes.get(pattern).map(|re| re.is_match(s)).unwrap_or(false))
+        }
+        Pred::Compare { field, op, value } => {
+            let lhs = match row.get(field) {
+                Some(v) => v,
+                None => return Ok(matches!(op, CmpOp::Ne | CmpOp::NotIn)),
+            };
+            match op {
+                CmpOp::Eq => Ok(lhs == value),
+                CmpOp::Ne => Ok(lhs != value),
+                CmpOp::In => {
+                    if let Value::Array(arr) = value {
+                        Ok(arr.contains(lhs))
+                    } else if let (Value::String(a), Value::String(b)) = (lhs, value) {
+                        Ok(b.contains(a.as_str()))
+                    } else {
+                        Ok(false)
+                    }
+                }
+                CmpOp::NotIn => {
+                    if let Value::Array(arr) = value {
+                        Ok(!arr.contains(lhs))
+                    } else if let (Value::String(a), Value::String(b)) = (lhs, value) {
+                        Ok(!b.contains(a.as_str()))
+                    } else {
+                        Ok(true)
+                    }
+                }
+                // Strict typed ordering: no silent cross-type float <-> str coercion!
+                CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
+                    let ord = match (lhs, value) {
+                        (Value::Number(a), Value::Number(b)) => {
+                            let af = a.as_f64().unwrap_or(f64::NAN);
+                            let bf = b.as_f64().unwrap_or(f64::NAN);
+                            match af.partial_cmp(&bf) {
+                                Some(o) => o,
+                                None => return Ok(false),
+                            }
+                        }
+                        (Value::String(a), Value::String(b)) => a.cmp(b),
+                        _ => return Ok(false),
+                    };
+                    Ok(match op {
+                        CmpOp::Lt => ord.is_lt(),
+                        CmpOp::Le => ord.is_le(),
+                        CmpOp::Gt => ord.is_gt(),
+                        CmpOp::Ge => ord.is_ge(),
+                        _ => unreachable!(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+fn cmp_json_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (a, b) {
+        (Some(Value::Number(x)), Some(Value::Number(y))) => x
+            .as_f64()
+            .unwrap_or(0.0)
+            .partial_cmp(&y.as_f64().unwrap_or(0.0))
+            .unwrap_or(Ordering::Equal),
+        (Some(Value::String(x)), Some(Value::String(y))) => x.cmp(y),
+        (Some(x), Some(y)) => x.to_string().cmp(&y.to_string()),
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Less,
+        (Some(_), None) => Ordering::Greater,
+    }
+}
