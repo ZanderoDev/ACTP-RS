@@ -19,7 +19,7 @@ Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`
 | **Latensi broker p95 / p99** | `0,925 ms` / `1,213 ms` | **`0,1743 ms` / `0,1815 ms`** | **5,3×–6,7× lebih cepat** |
 | **Regex linear `\w*\w?\w?x` (4.096 char, median 1.000 iterasi)** | `9.960 µs` (NFA Python) | **`6,33 µs`** (`3,18 µs` di 2.048c; **1,99×** linear) | **~1.570× lebih cepat** dari NFA Python |
 | **Regex linear `.*a?a?a?a?a?a?a?a?x` (4.096 char, median 1.000 iterasi)** | `24.640 µs` (NFA Python) | **`6,33 µs`** (`3,18 µs` di 2.048c; **1,99×** linear) | **~3.890× lebih cepat** dari NFA Python |
-| **`ACTP-SGIE` 1.000 tool (16 query Python persis)** | `5,95 ms` (`87,5%` Hard Sem R@5) | **`1,1128 ms`** (`100,0%` Lex/Sem R@5, `1,000` MRR@5) | **5,3× lebih cepat** pada katalog & query identik |
+| **`ACTP-SGIE` 1.000 tool (16 query; leksikon Rust diperluas)** | `5,95 ms` (`87,5%` Hard Sem R@5) | **`1,1128 ms`** (`100,0%` R@5 pada query dalam-leksikon) | **5,3× lebih cepat** (recall tidak langsung setara karena leksikon anchor Rust diperluas) |
 | **20k baris `filter+join+sort+spillover` (cap 256 KB)** | `63,31 ms` (1 spill) | **`71,95 ms`** (5 spill SQLite WAL) | Setara (didominasi I/O spillover SQLite WAL) |
 | **Uji balap TOCTOU 20 thread** | `WINS=1` | **`WINS=1`** | 100% atomik |
 | **Uji paritas lintas-bahasa (`scripts/parity_test.py`)** | Referensi | **8/8 identik** | Terverifikasi lewat `actp-cli --stdio` |

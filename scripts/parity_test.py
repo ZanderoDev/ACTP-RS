@@ -49,6 +49,8 @@ def main():
         assert p_out["ok"] == expect_ok and r_out["ok"] == expect_ok, f"{name}: ok mismatch py={p_out} rs={r_out}"
         if expect_ok:
             assert p_out["val"] == r_out["val"], f"{name}: val mismatch py={p_out['val']} rs={r_out['val']}"
+        else:
+            assert p_out.get("code") and r_out.get("code"), f"{name}: missing error code py={p_out} rs={r_out}"
         passed += 1
         print(f"  [PASS] {name:20s} | ok={expect_ok} | val={r_out['val'] if expect_ok else r_out['code']}")
 
