@@ -337,6 +337,7 @@ fn s12_sqlite_cross_restart_recovery_tamper_detection_and_session_isolation() {
 
     let secret = vec![9u8; 32];
     let b1 = ACTPBroker::with_config("sess_A", secret.clone(), "internal_ops", 1024, 1024, Some(db.clone()));
+    b1.set_eager_persist(true);
     let handle = b1.put_handle(json!({"msg": "persist_me"}), IFCLabel::trusted_public(), false).unwrap();
 
     // New broker instance with same session_id + secret recovers handle across restart

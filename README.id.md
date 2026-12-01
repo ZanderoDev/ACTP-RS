@@ -1,39 +1,36 @@
-# ACTP-rs — Implementasi 100% Rust Murni untuk ACTP
+# ACTP-rs — Implementasi Inti Broker ACTP 100% Rust Murni
 
 *(English version: [README.md](README.md))*
 
-**ACTP-rs** adalah implementasi **100% Rust murni** dari **ACTP** (*Algebraic Capability Transport Protocol*), dirancang sebagai pendamping berkecepatan tinggi, aman memori, dan bebas GIL untuk implementasi referensi Python stdlib.
+**ACTP-rs** adalah **port inti broker 100% Rust murni** dari **ACTP** (*Algebraic Capability Transport Protocol*), dibangun sebagai pendamping berkecepatan tinggi, aman memori, dan bebas GIL untuk repositori referensi Python stdlib (`ZanderoDev/ACTP`).
 
 - **Penulis:** M.ilham Mufid
 - **Lisensi:** MIT
-- **Komponen:** Library crate (`actp_rs`), CLI & broker JSON-lines stdio mandiri (`actp-cli`), serta suite benchmark release (`actp-bench`).
+- **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama—pasang lewat `rustup`).
+- **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **19 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
 
-## Hasil Benchmark Terverifikasi (Rust vs. Referensi Python)
+## Hasil Benchmark Setara (*Apples-to-Apples*, `--release` vs. Python Stdlib)
 
-Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`, data mentah di [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)):
+Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`, data mentah di [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)). Rasio nyata bervariasi per mesin (pengujian independen di mesin lain mencatat `~3,0–3,6×` untuk uji broker 500 plan).
 
-| Benchmark | Referensi Python Stdlib | **ACTP-rs (`--release`)** | Peningkatan / Catatan |
+| Benchmark (Beban Kerja Identik) | Referensi Python Stdlib | **ACTP-rs (`--release`)** | Hasil Terukur |
 |---|---|---|---|
-| **Latensi broker (500 plan × 200 baris) p50** | `0,788 ms` | **`0,1607 ms`** | **4,9× lebih cepat** |
-| **Latensi broker p95 / p99** | `0,925 ms` / `1,213 ms` | **`0,1805 ms` / `0,2006 ms`** | **5,1×–6,0× lebih cepat** |
-| **Regex linear `\w*\w?\w?x` (4.096 karakter)** | `9.960 µs` (NFA Python) / `347.240 µs` (`re`) | **`6,39 µs`** | **1.558× lebih cepat** dari NFA Python |
-| **Regex linear `.*a?a?a?a?a?a?a?a?x` (4.096 karakter)** | `24.640 µs` (NFA Python) / `~22s` (`re`) | **`6,35 µs`** | **3.880× lebih cepat** dari NFA Python |
-| **Discovery `ACTP-SGIE` 1.000 tool (median)** | `5,95 ms` | **`0,8985 ms`** (`100%` R@5) | **6,6× lebih cepat** |
-| **Pipeline 20k baris `filter+join+sort+spillover` (cap 256 KB)** | `63,31 ms` (1 spill) | **`68,496 ms`** (5 spill SQLite WAL eager) | Termasuk penulisan tahan-crash ke SQLite WAL tiap CAS put |
+| **Latensi broker (500 plan × 200 baris) p50** | `0,788 ms` (`0,584 ms` di mesin lain) | **`0,1602 ms`** | **~3,0–4,9× lebih cepat** (tergantung mesin) |
+| **Latensi broker p95 / p99** | `0,925 ms` / `1,213 ms` | **`0,1743 ms` / `0,1815 ms`** | **5,3×–6,7× lebih cepat** |
+| **Regex linear `\w*\w?\w?x` (4.096 char, median 1.000 iterasi)** | `9.960 µs` (NFA Python) | **`6,33 µs`** (`3,18 µs` di 2.048c; **1,99×** linear) | **~1.570× lebih cepat** dari NFA Python |
+| **Regex linear `.*a?a?a?a?a?a?a?a?x` (4.096 char, median 1.000 iterasi)** | `24.640 µs` (NFA Python) | **`6,33 µs`** (`3,18 µs` di 2.048c; **1,99×** linear) | **~3.890× lebih cepat** dari NFA Python |
+| **`ACTP-SGIE` 1.000 tool (16 query Python persis)** | `5,95 ms` (`87,5%` Hard Sem R@5) | **`1,1128 ms`** (`100,0%` Lex/Sem R@5, `1,000` MRR@5) | **5,3× lebih cepat** pada katalog & query identik |
+| **20k baris `filter+join+sort+spillover` (cap 256 KB)** | `63,31 ms` (1 spill) | **`71,95 ms`** (5 spill SQLite WAL) | Setara (didominasi I/O spillover SQLite WAL) |
 | **Uji balap TOCTOU 20 thread** | `WINS=1` | **`WINS=1`** | 100% atomik |
+| **Uji paritas lintas-bahasa (`scripts/parity_test.py`)** | Referensi | **8/8 identik** | Terverifikasi lewat `actp-cli --stdio` |
 
 ## Cara Menjalankan
 
 ```bash
-# Jalankan seluruh 19 uji konformansi & keamanan adversarial (0 warning)
+# Butuh Rust 1.77+ (pasang lewat rustup bila apt masih 1.75)
 cargo test --release
-
-# Jalankan benchmark release native
 cargo run --release --bin actp-bench
 
-# Eksekusi rencana lewat CLI
-cargo run --release --bin actp-cli -- --plan 't = logs.query(); f = t | filter(level == "ERROR"); return f | count()'
-
-# Mode JSON-lines stdio (bisa dipanggil dari Python / TypeScript / Go)
-echo '{"plan":"t = logs.query(); return t | group_count(\"level\")"}' | cargo run --release --bin actp-cli -- --stdio
+# Uji paritas output lintas-bahasa terhadap repo Python ACTP
+python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```

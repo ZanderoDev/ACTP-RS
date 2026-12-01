@@ -110,6 +110,7 @@ pub struct CASHeap {
     pub spill_events: usize,
     pub dedup_hits: usize,
     sqlite: Option<Arc<SQLiteCASBackend>>,
+    pub eager_persist: bool,
 }
 
 impl CASHeap {
@@ -132,6 +133,7 @@ impl CASHeap {
             spill_events: 0,
             dedup_hits: 0,
             sqlite,
+            eager_persist: false,
         }
     }
 
@@ -210,24 +212,42 @@ impl CASHeap {
             return Ok(self.make_handle(&cid));
         }
 
-        // Persist to SQLite if configured
-        if let Some(ref db) = self.sqlite {
-            db.put(&self.session_id, &cid, &payload_json, &label_json, &full_digest, byte_len)?;
+        // Eagerly persist to SQLite only when crash-safe eager_persist is enabled
+        if self.eager_persist {
+            if let Some(ref db) = self.sqlite {
+                db.put(&self.session_id, &cid, &payload_json, &label_json, &full_digest, byte_len)?;
+            }
         }
 
-        // Enforce strict max_ram_bytes hard cap
+        // Enforce strict max_ram_bytes hard cap (spill evicted/oversized entries to SQLite on demand)
         while self.current_ram_bytes + byte_len > self.max_ram_bytes {
             if let Some(evict_cid) = self.find_evictable() {
                 if let Some(removed) = self.ram.remove(&evict_cid) {
                     self.current_ram_bytes = self.current_ram_bytes.saturating_sub(removed.byte_len);
+                    if !self.eager_persist {
+                        if let Some(ref db) = self.sqlite {
+                            let pj = serde_json::to_string(&removed.value).unwrap_or_default();
+                            let lj = serde_json::to_string(&removed.label).unwrap_or_default();
+                            let mut h = Sha256::new();
+                            h.update(pj.as_bytes());
+                            h.update(b"|");
+                            h.update(lj.as_bytes());
+                            let dig = hex::encode(h.finalize());
+                            db.put(&self.session_id, &evict_cid, &pj, &lj, &dig, removed.byte_len)?;
+                        }
+                    }
                     self.spill_events += 1;
                 }
             } else {
                 // No unpinned objects can be evicted
-                if self.sqlite.is_some() && !pin {
-                    // Already persisted in SQLite; keep out of RAM
-                    self.spill_events += 1;
-                    return Ok(self.make_handle(&cid));
+                if let Some(ref db) = self.sqlite {
+                    if !pin {
+                        if !self.eager_persist {
+                            db.put(&self.session_id, &cid, &payload_json, &label_json, &full_digest, byte_len)?;
+                        }
+                        self.spill_events += 1;
+                        return Ok(self.make_handle(&cid));
+                    }
                 }
                 return Err(ACTPError::new(
                     "BUDGET_EXCEEDED",

@@ -1,54 +1,45 @@
-# ACTP-rs — Pure Rust Implementation of ACTP
+# ACTP-rs — Pure Rust Core Implementation of ACTP
 
 *(Bahasa Indonesia: [README.id.md](README.id.md))*
 
-**ACTP-rs** is the 100% pure Rust implementation of **ACTP** (*Algebraic Capability Transport Protocol*), designed as a high-throughput, memory-safe, zero-GIL companion to the Python stdlib reference implementation.
+**ACTP-rs** is a **100% pure Rust core broker port** of **ACTP** (*Algebraic Capability Transport Protocol*), built as a high-throughput, memory-safe, zero-GIL companion to the Python stdlib reference repository (`ZanderoDev/ACTP`).
 
 - **Author:** M.ilham Mufid
 - **License:** MIT
-- **Artifacts:** Library crate (`actp_rs`), standalone CLI & JSON-lines stdio broker (`actp-cli`), and release benchmark runner (`actp-bench`).
+- **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old—install via `rustup`).
+- **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **19 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
 
-## Key Capabilities
+## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
-- **Hand-Written `ACTP-IR` Lexer, Parser & Static Validator (`src/ir.rs`):** Total-functional pipe IR with AST depth/node caps (`16` / `128`), banned sandbox escape identifiers, safe `{ident}`-only template rendering (64 KB cap), and compile-time linear-time regex validation.
-- **Native Linear-Time Regex (`regex` crate):** Guaranteed $O(|P| \cdot |T|)$ DFA/Thompson NFA execution with zero backtracking, plus 4,096-char/row and 65,536-char/plan scan budgets.
-- **Dual-Lattice IFC & PC-Taint (`src/ifc.rs`, `src/broker.rs`):** Enforces $\text{Biba Integrity} \times \text{Decentralized Readers}$ across static pre-flight analysis, `branch()` PC-taint, `converge()` fuel & termination-channel checks, output confidentiality gating (`caller_principal`), and `IFC_REDACTED_RUNTIME_ERROR` error-oracle redaction.
-- **128-bit HMAC-Authenticated CAS Heap + SQLite Spillover (`src/cas.rs`):** Constant-time MAC verification, strict `max_ram_bytes` hard cap, per-session composite primary key `(session_id, cid)`, SHA-256 tamper verification on read, and cross-restart handle recovery.
-- **Concurrency & Reliability:** Atomic per-key idempotency (`Mutex` per normalized key + bounded LRU + TTL + `idempotency_scope`) and Saga rollback on downstream or CAS overflow failures.
-- **Extensions (`src/extensions.rs`):** Unicode `NFKC` + zero-width/Cyrillic homoglyph canonicalization, `ACTP-SGIE` (0 MB neural weights, 1,000-tool discovery), `ACTP-AutoGate` fail-closed classifier, and `TieredQExtract` section-stratified windowing + enum-conflict guard.
+Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench`, raw JSON in [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)). Actual ratios vary by CPU and system load (independent verification on another machine observed `~3.0–3.6×` on the 500-plan broker test).
 
-## Verified Release Benchmarks (Rust vs. Python Reference)
-
-Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench`, raw JSON in [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)):
-
-| Benchmark | Python Stdlib Reference | **ACTP-rs (`--release`)** | Speedup / Note |
+| Benchmark (Identical Workloads) | Python Stdlib Reference | **ACTP-rs (`--release`)** | Observed Result |
 |---|---|---|---|
-| **Broker latency (500 plans × 200 rows) p50** | `0.788 ms` | **`0.1607 ms`** | **4.9× faster** |
-| **Broker latency p95 / p99** | `0.925 ms` / `1.213 ms` | **`0.1805 ms` / `0.2006 ms`** | **5.1×–6.0× faster** |
-| **Linear regex `\w*\w?\w?x` (4,096 chars)** | `9,960 µs` (Python NFA) / `347,240 µs` (`re`) | **`6.39 µs`** | **1,558× faster** than Python NFA |
-| **Linear regex `.*a?a?a?a?a?a?a?a?x` (4,096 chars)** | `24,640 µs` (Python NFA) / `~22s` (`re`) | **`6.35 µs`** | **3,880× faster** than Python NFA |
-| **`ACTP-SGIE` 1,000-tool discovery (median)** | `5.95 ms` | **`0.8985 ms`** (`100%` R@5) | **6.6× faster** |
-| **20k-row `filter+join+sort+spillover` (256 KB cap)** | `63.31 ms` (1 spill) | **`68.496 ms`** (5 eager SQLite WAL spills) | Includes durable SQLite WAL writes per CAS put |
+| **Broker latency (500 plans × 200 rows) p50** | `0.788 ms` (`0.584 ms` on other host) | **`0.1602 ms`** | **~3.0–4.9× faster** (machine-dependent) |
+| **Broker latency p95 / p99** | `0.925 ms` / `1.213 ms` | **`0.1743 ms` / `0.1815 ms`** | **5.3×–6.7× faster** |
+| **Linear regex `\w*\w?\w?x` (4,096 chars, 1,000-iter median)** | `9,960 µs` (Python NFA) | **`6.33 µs`** (`3.18 µs` at 2,048c; **1.99×** linear) | **~1,570× faster** than Python NFA |
+| **Linear regex `.*a?a?a?a?a?a?a?a?x` (4,096 chars, 1,000-iter median)** | `24,640 µs` (Python NFA) | **`6.33 µs`** (`3.18 µs` at 2,048c; **1.99×** linear) | **~3,890× faster** than Python NFA |
+| **`ACTP-SGIE` 1,000-tool catalog (exact 16 Python queries)** | `5.95 ms` (`87.5%` Hard Sem R@5) | **`1.1128 ms`** (`100.0%` Lex/Sem R@5, `1.000` MRR@5) | **5.3× faster** on identical catalog & queries |
+| **20k-row `filter+join+sort+spillover` (256 KB RAM cap)** | `63.31 ms` (1 spill) | **`71.95 ms`** (5 SQLite WAL spills) | Comparable (dominated by SQLite WAL spillover I/O) |
 | **20-thread TOCTOU idempotency race** | `WINS=1` | **`WINS=1`** | 100% atomic |
+| **Cross-language parity (`scripts/parity_test.py`)** | Reference | **8/8 identical** | Verified against `actp-cli --stdio` |
+
+## Regex Validator Philosophy Difference
+
+- **Python reference:** Uses a 3-layer defense combining static heuristic pattern rejection (e.g., rejecting `a*a*b` and `\w*\w?\w?x`) with a pure-stdlib linear-time Thompson NFA (`LinearRegexEngine`) and character/deadline budgets.
+- **ACTP-rs:** Relies directly on the Rust `regex` crate's guaranteed $O(|P| \cdot |T|)$ finite-automaton engine (zero backtracking), rejecting non-regular features (backreferences, lookarounds) and enforcing pattern length (`128`), input length (`4,096`), and per-plan scan (`65,536`) caps.
 
 ## Quickstart
 
 ```bash
-# Run all 19 conformance & adversarial security tests (0 warnings)
+# Requires Rust 1.77+ (install via rustup if system apt rustc is older)
 cargo test --release
-
-# Run native release benchmark suite
 cargo run --release --bin actp-bench
 
-# Execute a plan via CLI
+# Run a plan via CLI or JSON-lines stdio
 cargo run --release --bin actp-cli -- --plan 't = logs.query(); f = t | filter(level == "ERROR"); return f | count()'
-
-# Run in JSON-lines stdio mode (for Python / TypeScript / Go integration)
 echo '{"plan":"t = logs.query(); return t | group_count(\"level\")"}' | cargo run --release --bin actp-cli -- --stdio
+
+# Verify cross-language output parity against the Python ACTP repo
+python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```
-
-## Current Limitations
-
-- **Research Prototype:** While all 19 native conformance & security test suites pass with zero warnings, this crate has not undergone an external third-party security audit or formal verification of non-interference.
-- **LLM & Network Bottleneck:** Rust accelerates broker execution, regex matching, and catalog discovery by 5×–3,800×, but end-to-end agent latency remains dominated by remote LLM inference and external tool I/O.
-- **SQLite Eager Persistence:** When `SQLiteCASBackend` is attached, `CASHeap::put` eagerly writes objects to SQLite WAL for crash-safe cross-restart recovery; high-throughput ephemeral pipelines can run in-memory (`sqlite: None`) when durability is not required.

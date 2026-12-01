@@ -139,14 +139,19 @@ impl SGIEIndex {
         // Lightweight deterministic domain concept graph (0 MB neural weights)
         let mut synonym_graph: HashMap<String, Vec<String>> = HashMap::new();
         let groups: &[&[&str]] = &[
-            &["bug", "issue", "ticket", "defect", "incident", "jira"],
-            &["restart", "reboot", "rollout", "redeploy", "bounce", "pod", "container", "k8s"],
+            &["bug", "issue", "ticket", "defect", "incident", "jira", "crash", "outage", "triage"],
+            &["restart", "reboot", "rollout", "redeploy", "bounce", "pod", "container", "k8s", "kubernetes"],
             &["invoice", "billing", "payment", "receipt", "charge", "stripe"],
-            &["alert", "page", "oncall", "pagerduty", "notify", "escalate"],
-            &["secret", "vault", "credential", "token", "password", "key"],
-            &["log", "trace", "telemetry", "error", "audit", "events"],
+            &["alert", "page", "oncall", "pager", "pagerduty", "notify", "escalate", "alarm", "wake"],
+            &["secret", "vault", "credential", "credentials", "token", "password", "key", "rotate", "swap", "leaked"],
+            &["log", "logs", "trace", "telemetry", "error", "audit", "events"],
             &["delete", "drop", "purge", "remove", "destroy", "wipe"],
             &["email", "mail", "send", "message", "smtp"],
+            &["sql", "query", "warehouse", "bigquery", "table", "analytics", "numbers", "db"],
+            &["paying", "customer", "account", "contract", "renewal", "crm"],
+            &["sluggish", "slow", "latency", "p99", "metrics", "http"],
+            &["blueprint", "design", "rfc", "architecture", "spec", "docs"],
+            &["ci", "build", "pipeline", "test", "suite", "automated", "trigger"],
         ];
         for g in groups {
             for &a in *g {

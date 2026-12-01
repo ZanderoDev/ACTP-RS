@@ -791,7 +791,7 @@ impl Parser {
                 }
                 PipeOp::Sort { field, descending }
             }
-            "limit" => {
+            "limit" | "take" | "head" => {
                 let n = match self.next() {
                     Tok::Int(v) if v >= 0 => v as usize,
                     _ => return Err(ACTPError::compile("COMPILE_ERROR", "limit() expects non-negative integer.")),

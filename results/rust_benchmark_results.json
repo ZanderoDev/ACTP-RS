@@ -1,34 +1,46 @@
 {
   "broker_500_plans_200_rows_ms": {
-    "p50": 0.1607,
-    "p95": 0.1805,
-    "p99": 0.2006
+    "p50": 0.4251,
+    "p95": 0.7047,
+    "p99": 0.7415
   },
   "cas_spill_events": 5,
-  "linear_regex_4096_torture": [
+  "linear_regex_4096_torture_1000_iter_median": [
     {
+      "iterations": 1000,
       "matched": true,
+      "median_us_2048": 0.06,
+      "median_us_4096": 0.06,
       "pattern": "(a+)+$",
-      "us_2048": 14.46,
-      "us_4096": 0.11
+      "scaling_ratio_4k_over_2k": 0.98
     },
     {
+      "iterations": 1000,
       "matched": false,
+      "median_us_2048": 4.84,
+      "median_us_4096": 9.63,
       "pattern": "\\w*\\w?\\w?x",
-      "us_2048": 21.54,
-      "us_4096": 6.39
+      "scaling_ratio_4k_over_2k": 1.99
     },
     {
+      "iterations": 1000,
       "matched": false,
+      "median_us_2048": 4.84,
+      "median_us_4096": 9.63,
       "pattern": ".*a?a?a?a?a?a?a?a?x",
-      "us_2048": 9.14,
-      "us_4096": 6.35
+      "scaling_ratio_4k_over_2k": 1.99
     }
   ],
-  "pipeline_20k_join_sort_spillover_ms": 68.496,
-  "sgie_1000_tools": {
-    "median_ms": 0.8985,
-    "recall_at_5_pct": 100.0
+  "pipeline_20k_join_sort_spillover_ms": 123.158,
+  "sgie_1000_tools_exact_16_queries": {
+    "catalog_size": 1000,
+    "lexical_r1_pct": 100.0,
+    "lexical_r5_pct": 100.0,
+    "median_ms": 1.7202,
+    "overall_mrr5": 1.0,
+    "queries": 16,
+    "semantic_hard_r1_pct": 100.0,
+    "semantic_hard_r5_pct": 100.0
   },
   "toctou_20_thread_wins": 1
 }

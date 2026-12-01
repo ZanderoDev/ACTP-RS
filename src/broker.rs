@@ -208,6 +208,10 @@ impl ACTPBroker {
         self.vault_secrets.push(secret.into());
     }
 
+    pub fn set_eager_persist(&self, enabled: bool) {
+        self.heap.lock().unwrap().eager_persist = enabled;
+    }
+
     pub fn cas_stats(&self) -> (usize, usize, usize) {
         let h = self.heap.lock().unwrap();
         (h.current_ram_bytes(), h.spill_events, h.dedup_hits)
