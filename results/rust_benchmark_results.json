@@ -1,42 +1,42 @@
 {
   "broker_500_plans_200_rows_ms": {
-    "p50": 0.1602,
-    "p95": 0.1743,
-    "p99": 0.1815
+    "p50": 0.4299,
+    "p95": 0.7009,
+    "p99": 0.7502
   },
   "cas_spill_events": 5,
   "linear_regex_4096_torture_1000_iter_median": [
     {
       "iterations": 1000,
       "matched": true,
-      "median_us_2048": 0.03,
-      "median_us_4096": 0.03,
+      "median_us_2048": 0.05,
+      "median_us_4096": 0.05,
       "pattern": "(a+)+$",
-      "scaling_ratio_4k_over_2k": 1.0
+      "scaling_ratio_4k_over_2k": 1.02
     },
     {
       "iterations": 1000,
       "matched": false,
-      "median_us_2048": 3.18,
-      "median_us_4096": 6.33,
+      "median_us_2048": 4.84,
+      "median_us_4096": 9.63,
       "pattern": "\\w*\\w?\\w?x",
       "scaling_ratio_4k_over_2k": 1.99
     },
     {
       "iterations": 1000,
       "matched": false,
-      "median_us_2048": 3.18,
-      "median_us_4096": 6.33,
+      "median_us_2048": 4.84,
+      "median_us_4096": 9.63,
       "pattern": ".*a?a?a?a?a?a?a?a?x",
       "scaling_ratio_4k_over_2k": 1.99
     }
   ],
-  "pipeline_20k_join_sort_spillover_ms": 71.948,
+  "pipeline_20k_join_sort_spillover_ms": 132.044,
   "sgie_1000_tools_exact_16_queries": {
     "catalog_size": 1000,
     "lexical_r1_pct": 100.0,
     "lexical_r5_pct": 100.0,
-    "median_ms": 1.1128,
+    "median_ms": 1.7125,
     "overall_mrr5": 1.0,
     "queries": 16,
     "semantic_hard_r1_pct": 100.0,
