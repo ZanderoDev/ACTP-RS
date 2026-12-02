@@ -33,6 +33,8 @@ Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench
 
 ![ACTP Benchmark Analysis](assets/actp_benchmark_analysis.png)
 
+*(Raw evidence: [`results/live_mcp_vs_actp_gpt62.json`](results/live_mcp_vs_actp_gpt62.json).)*
+
 Real API token usage and end-to-end latency measured live against the official `mcp-server-time` (`stdio`, v2026.11.27) and a 500-row production log triage task (zero retries, zero grammar-constrained decoding):
 
 | Live Workload (`gpt-6.2-astra`) | Standard MCP (Tool-Calling) | **ACTP (`ACTP-IR` 1-Shot)** | ACTP Advantage |

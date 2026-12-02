@@ -1,0 +1,58 @@
+{
+  "model": "gpt-6.2-astra",
+  "recorded_date": "2026-12-02",
+  "temperature": 0.0,
+  "cfg_decoding": false,
+  "reproduction_script": "benchmarks/bench_live_mcp_vs_actp.py",
+  "workload_1_live_mcp_server_time": {
+    "mcp_server": "mcp-server-time v2026.11.27 (stdio)",
+    "standard_mcp": {
+      "prompt_tokens": 2364,
+      "completion_tokens": 228,
+      "total_tokens": 2592,
+      "turns": 3,
+      "tool_calls": 5,
+      "wall_ms": 44205.6
+    },
+    "actp_1shot": {
+      "prompt_tokens": 182,
+      "completion_tokens": 215,
+      "total_tokens": 397,
+      "turns": 1,
+      "ok": true,
+      "broker_exec_ms": 14.64,
+      "wall_ms": 19897.3,
+      "plan": "now = time.get_current_time(timezone=\"Asia/Jakarta\")\nutc = time.convert_time(source_timezone=\"Asia/Jakarta\", time=\"14:00\", target_timezone=\"UTC\")\nny = time.convert_time(source_timezone=\"Asia/Jakarta\", time=\"14:00\", target_timezone=\"America/New_York\")\nlondon = time.convert_time(source_timezone=\"Asia/Jakarta\", time=\"14:00\", target_timezone=\"Europe/London\")\ntokyo = time.convert_time(source_timezone=\"Asia/Jakarta\", time=\"14:00\", target_timezone=\"Asia/Tokyo\")\nreturn template(\"UTC: {u}; America/New_York: {n}; Europe/London: {l}; Asia/Tokyo: {t}\", u=get(get(utc, \"target\"), \"datetime\"), n=get(get(ny, \"target\"), \"datetime\"), l=get(get(london, \"target\"), \"datetime\"), t=get(get(tokyo, \"target\"), \"datetime\"))",
+      "output": "UTC: 2026-12-02T07:00:00+00:00; America/New_York: 2026-12-02T02:00:00-05:00; Europe/London: 2026-12-02T07:00:00+00:00; Asia/Tokyo: 2026-12-02T16:00:00+09:00"
+    },
+    "token_reduction_factor": 6.53,
+    "token_reduction_pct": 84.7,
+    "wall_speedup_factor": 2.22
+  },
+  "workload_2_500_row_log_triage": {
+    "ground_truth_count": 36,
+    "standard_mcp": {
+      "prompt_tokens": 2003,
+      "completion_tokens": 143,
+      "total_tokens": 2146,
+      "turns": 2,
+      "exact": true,
+      "wall_ms": 22759.0
+    },
+    "actp_1shot": {
+      "prompt_tokens": 122,
+      "completion_tokens": 31,
+      "total_tokens": 153,
+      "turns": 1,
+      "ok": true,
+      "exact": true,
+      "broker_exec_ms": 5.2,
+      "wall_ms": 9429.0,
+      "plan": "n = logs.query(env=\"prod\") | filter(level == \"ERROR\" and latency_ms > 500) | count()\nreturn n",
+      "output": 36
+    },
+    "token_reduction_factor": 14.03,
+    "token_reduction_pct": 92.9,
+    "wall_speedup_factor": 2.41
+  }
+}

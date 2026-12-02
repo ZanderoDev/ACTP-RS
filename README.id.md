@@ -28,6 +28,8 @@ Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`
 
 ![ACTP Benchmark Analysis](assets/actp_benchmark_analysis.png)
 
+*(Data mentah: [`results/live_mcp_vs_actp_gpt62.json`](results/live_mcp_vs_actp_gpt62.json).)*
+
 Penggunaan token API asli dan latensi *end-to-end* yang diukur langsung melawan server resmi `mcp-server-time` (`stdio`, v2026.11.27) dan triage 500 baris log produksi (0 retry, 0 grammar-constrained decoding):
 
 | Beban Kerja Live (`gpt-6.2-astra`) | Standard MCP (Tool-Calling) | **ACTP (`ACTP-IR` 1-Shot)** | Keunggulan ACTP |
