@@ -4,7 +4,7 @@
 
 **ACTP-rs** adalah **port inti broker 100% Rust murni** dari **ACTP** (*Algebraic Capability Transport Protocol*), dibangun sebagai pendamping berkecepatan tinggi, aman memori, dan bebas GIL untuk repositori referensi Python stdlib (`ZanderoDev/ACTP`).
 
-- **Penulis:** M.ilham Mufid
+- **Penulis:** M. Ilham Mufid
 - **Lisensi:** MIT
 - **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama—pasang lewat `rustup`).
 - **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **19 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
@@ -23,6 +23,17 @@ Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`
 | **20k baris `filter+join+sort+spillover` (cap 256 KB)** | `63,31 ms` (1 spill) | **`71,95 ms`** (5 spill SQLite WAL) | Setara (didominasi I/O spillover SQLite WAL) |
 | **Uji balap TOCTOU 20 thread** | `WINS=1` | **`WINS=1`** | 100% atomik |
 | **Uji paritas lintas-bahasa (`scripts/parity_test.py`)** | Referensi | **8/8 identik** | Terverifikasi lewat `actp-cli --stdio` |
+
+## Benchmark Live LLM: Standard MCP vs. ACTP (`gpt-6.2-astra`, 0 CFG)
+
+![ACTP Benchmark Analysis](assets/actp_benchmark_analysis.png)
+
+Penggunaan token API asli dan latensi *end-to-end* yang diukur langsung melawan server resmi `mcp-server-time` (`stdio`, v2026.11.27) dan triage 500 baris log produksi (0 retry, 0 grammar-constrained decoding):
+
+| Beban Kerja Live (`gpt-6.2-astra`) | Standard MCP (Tool-Calling) | **ACTP (`ACTP-IR` 1-Shot)** | Keunggulan ACTP |
+|---|---|---|---|
+| **W1: Live `mcp-server-time` (5 RPC)** | `2.592 tok` (3 turn, `44,21 dtk`) | **`397 tok`** (1 turn, `19,90 dtk`, broker `14,64 ms`) | **6,53× lebih hemat (-84,7%)**, **2,22× lebih cepat** |
+| **W2: Triage 500 Baris Log (`ans = 36`)** | `2.146 tok` (2 turn, `22,76 dtk`) | **`153 tok`** (1 turn, `9,43 dtk`, broker `5,20 ms`) | **14,03× lebih hemat (-92,9%)**, **2,41× lebih cepat** |
 
 ## Cara Menjalankan
 
