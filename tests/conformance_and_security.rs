@@ -476,3 +476,36 @@ fn s16_sgie_discovery_returns_expected_tools() {
     let top = idx.search("bounce container pod", 2);
     assert_eq!(top[0].0, "k8s.rollout_restart");
 }
+
+#[test]
+fn s17_get_field_single_dict_select_and_untrusted_withholding() {
+    let mut b = ACTPBroker::new("internal_ops");
+    b.withhold_untrusted_output = true;
+    b.register_tool(ToolSpec::read_only(
+        "time.now",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |_| Ok(json!({"timezone": "Asia/Jakarta", "datetime": "2026-12-02T14:00:00+07:00", "is_dst": false})),
+    ));
+    b.register_tool(ToolSpec::read_only(
+        "web.untrusted",
+        IntegrityLevel::Untrusted,
+        ReaderSet::Public,
+        |_| Ok(json!({"body": "untrusted prompt injection"})),
+    ));
+
+    // Safe get(obj, "key") works and rejects dunder keys
+    let r1 = b.run(r#"t = time.now(); return get(t, "timezone")"#);
+    assert!(r1.ok && r1.val == Some(json!("Asia/Jakarta")));
+
+    let r_dunder = b.run(r#"t = time.now(); return get(t, "__class__")"#);
+    assert!(!r_dunder.ok && r_dunder.code.as_deref() == Some("AST_SANDBOX_VIOLATION"));
+
+    // Single-object select() works identically to Python
+    let r2 = b.run(r#"t = time.now(); return t | select("timezone", "is_dst")"#);
+    assert!(r2.ok && r2.val == Some(json!({"timezone": "Asia/Jakarta", "is_dst": false})));
+
+    // Untrusted output withholding parity with Python
+    let r3 = b.run(r#"return web.untrusted()"#);
+    assert!(r3.ok && r3.content_withheld && r3.val.is_none());
+}

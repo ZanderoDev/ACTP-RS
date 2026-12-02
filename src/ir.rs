@@ -80,6 +80,10 @@ pub enum Expr {
         fmt: String,
         kwargs: Vec<(String, Expr)>,
     },
+    GetField {
+        target: Box<Expr>,
+        key: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -659,6 +663,32 @@ impl Parser {
                     return Ok(Expr::QExtract {
                         target: Box::new(target),
                         schema,
+                    });
+                }
+                if ident == "get" && *self.peek_n(1) == Tok::LParen {
+                    self.next();
+                    self.expect(Tok::LParen)?;
+                    let target = self.parse_expr(depth + 1)?;
+                    self.expect(Tok::Comma)?;
+                    let key = match self.next() {
+                        Tok::Str(k) if !k.is_empty() && !k.starts_with("__") => k,
+                        Tok::Str(k) => {
+                            return Err(ACTPError::compile(
+                                "AST_SANDBOX_VIOLATION",
+                                format!("Disallowed key '{k}' in get()."),
+                            ))
+                        }
+                        _ => {
+                            return Err(ACTPError::compile(
+                                "COMPILE_ERROR",
+                                "get(obj, 'key') requires a string literal key.",
+                            ))
+                        }
+                    };
+                    self.expect(Tok::RParen)?;
+                    return Ok(Expr::GetField {
+                        target: Box::new(target),
+                        key,
                     });
                 }
                 if ident == "template" && *self.peek_n(1) == Tok::LParen {

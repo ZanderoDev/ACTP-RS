@@ -106,6 +106,8 @@ pub struct RunOutcome {
     pub error: Option<String>,
     pub failed_step_index: Option<usize>,
     pub rolled_back: Vec<String>,
+    #[serde(default)]
+    pub content_withheld: bool,
 }
 
 struct IdemEntry {
@@ -144,6 +146,7 @@ pub struct ACTPBroker {
     pub max_regex_scan_chars: usize,
     pub max_idempotency_entries: usize,
     pub idempotency_ttl_secs: u64,
+    pub withhold_untrusted_output: bool,
     tools: HashMap<String, ToolSpec>,
     heap: Mutex<CASHeap>,
     idem: Mutex<IdemStore>,
@@ -191,6 +194,7 @@ impl ACTPBroker {
             max_regex_scan_chars: 65_536,
             max_idempotency_entries: 1024,
             idempotency_ttl_secs: 3600,
+            withhold_untrusted_output: false,
             tools: HashMap::new(),
             heap: Mutex::new(heap),
             idem: Mutex::new(IdemStore::new()),
@@ -251,6 +255,7 @@ impl ACTPBroker {
                     error: Some(e.message),
                     failed_step_index: None,
                     rolled_back: Vec::new(),
+                    content_withheld: false,
                 }
             }
         };
@@ -267,6 +272,7 @@ impl ACTPBroker {
                 error: Some(e.message),
                 failed_step_index: None,
                 rolled_back: Vec::new(),
+                    content_withheld: false,
             };
         }
 
@@ -286,6 +292,7 @@ impl ACTPBroker {
                     error: Some(format!("Plan execution exceeded {:?} timeout.", self.plan_timeout)),
                     failed_step_index: Some(step_idx),
                     rolled_back: rb,
+                                content_withheld: false,
                 };
             }
 
@@ -316,6 +323,7 @@ impl ACTPBroker {
                                     error: Some(e.message),
                                     failed_step_index: None, // Redacted to prevent error-oracle leakage
                                     rolled_back: rb,
+                                content_withheld: false,
                                 };
                             }
                             return RunOutcome {
@@ -326,6 +334,7 @@ impl ACTPBroker {
                                 error: Some(e.message),
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
+                                content_withheld: false,
                             };
                         }
                     }
@@ -356,6 +365,7 @@ impl ACTPBroker {
                                     )),
                                     failed_step_index: Some(step_idx),
                                     rolled_back: rb,
+                                content_withheld: false,
                                 };
                             }
                             // Enforce max_rows even on direct return without pipe
@@ -374,18 +384,21 @@ impl ACTPBroker {
                                         )),
                                         failed_step_index: Some(step_idx),
                                         rolled_back: rb,
+                                content_withheld: false,
                                     };
                                 }
                             }
                             let scrubbed = scrub_secrets(&val, &self.vault_secrets);
+                            let withheld = self.withhold_untrusted_output && lbl.integrity == IntegrityLevel::Untrusted;
                             return RunOutcome {
                                 ok: true,
                                 cap: Some(cap),
-                                val: Some(scrubbed),
+                                val: if withheld { None } else { Some(scrubbed) },
                                 code: None,
                                 error: None,
                                 failed_step_index: None,
                                 rolled_back: Vec::new(),
+                                content_withheld: withheld,
                             };
                         }
                         Err(e) => {
@@ -399,6 +412,7 @@ impl ACTPBroker {
                                     error: Some(e.message),
                                     failed_step_index: None,
                                     rolled_back: rb,
+                                content_withheld: false,
                                 };
                             }
                             return RunOutcome {
@@ -409,6 +423,7 @@ impl ACTPBroker {
                                 error: Some(e.message),
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
+                                content_withheld: false,
                             };
                         }
                     }
@@ -424,6 +439,7 @@ impl ACTPBroker {
             error: Some("Plan did not end with a return statement.".to_string()),
             failed_step_index: None,
             rolled_back: Vec::new(),
+                    content_withheld: false,
         }
     }
 
@@ -596,6 +612,7 @@ impl ACTPBroker {
                 }
                 Ok(combined)
             }
+            Expr::GetField { target, .. } => self.preflight_expr(target, env, pc, p_hash, tokens),
         }
     }
 
@@ -914,6 +931,27 @@ impl ACTPBroker {
                 let cap = self.heap.lock().unwrap().put(v.clone(), combined.clone(), false)?;
                 Ok((cap, v, combined))
             }
+            Expr::GetField { target, key } => {
+                let (_, tval, tlbl) = self.eval_expr(
+                    target,
+                    env,
+                    pc,
+                    opts,
+                    saga_log,
+                    regex_chars_scanned,
+                    plan_q_bits,
+                    start,
+                )?;
+                let obj = tval
+                    .as_object()
+                    .ok_or_else(|| ACTPError::new("TYPE_ERROR", "get(obj, 'key') expects a JSON object."))?;
+                let field_val = obj
+                    .get(key)
+                    .cloned()
+                    .ok_or_else(|| ACTPError::new("KEY_ERROR", format!("Key '{key}' not found in object.")))?;
+                let cap = self.heap.lock().unwrap().put(field_val.clone(), tlbl.clone(), false)?;
+                Ok((cap, field_val, tlbl))
+            }
         }
     }
 
@@ -926,6 +964,17 @@ impl ACTPBroker {
         regex_chars_scanned: &mut usize,
         start: Instant,
     ) -> ACTPResult<(Value, IFCLabel)> {
+        if let PipeOp::Select(fields) = op {
+            if let Value::Object(map) = in_val {
+                let mut nm = Map::new();
+                for f in fields {
+                    if let Some(v) = map.get(f) {
+                        nm.insert(f.clone(), v.clone());
+                    }
+                }
+                return Ok((Value::Object(nm), in_lbl));
+            }
+        }
         let rows = match in_val {
             Value::Array(a) => a,
             _ => return Err(ACTPError::new("TYPE_ERROR", "Pipe operator expects a list of records.")),
