@@ -146,6 +146,14 @@ pub struct ACTPBroker {
     pub max_regex_scan_chars: usize,
     pub max_idempotency_entries: usize,
     pub idempotency_ttl_secs: u64,
+    /// When true, idempotency deduplication only runs if `RunOptions::idempotency_scope` is Some.
+    /// Useful for interactive GUI/desktop brokers where repeated clicks or keystrokes without an
+    /// explicit scope must execute every time. Default: false (strict session-wide dedup).
+    pub idempotency_require_scope: bool,
+    /// When true, Biba integrity permits Untrusted observation outputs (e.g. AT-SPI trees) to flow
+    /// into LowWrite interactive tools while still blocking Untrusted -> HighRisk sinks.
+    /// Default: false (strict Biba blocking both LowWrite and HighRisk).
+    pub allow_untrusted_low_write: bool,
     pub withhold_untrusted_output: bool,
     tools: HashMap<String, ToolSpec>,
     heap: Mutex<CASHeap>,
@@ -194,6 +202,8 @@ impl ACTPBroker {
             max_regex_scan_chars: 65_536,
             max_idempotency_entries: 1024,
             idempotency_ttl_secs: 3600,
+            idempotency_require_scope: false,
+            allow_untrusted_low_write: false,
             withhold_untrusted_output: false,
             tools: HashMap::new(),
             heap: Mutex::new(heap),
@@ -494,10 +504,14 @@ impl ACTPBroker {
                     let vl = self.preflight_expr(v_expr, env, pc, p_hash, tokens)?;
                     combined = combined.join(&vl);
                 }
-                // Biba Integrity: Untrusted data or Untrusted PC cannot flow into LowWrite or HighRisk sinks
-                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
-                    && combined.integrity == IntegrityLevel::Untrusted
-                {
+                // Biba Integrity: Untrusted data or Untrusted PC cannot flow into blocked write/high-risk sinks
+                let biba_blocked_risk = match spec.risk {
+                    RiskLevel::HighRisk => true,
+                    RiskLevel::LowWrite => !self.allow_untrusted_low_write,
+                    RiskLevel::ReadOnly => false,
+                };
+                if biba_blocked_risk && combined.integrity == IntegrityLevel::Untrusted {
+
                     return Err(ACTPError::preflight(
                         "IFC_INTEGRITY_BLOCK",
                         format!("Untrusted data/PC cannot invoke write/high-risk tool '{full}'."),
@@ -579,9 +593,13 @@ impl ACTPBroker {
                         format!("converge() termination channel blocked for '{full}'."),
                     ));
                 }
-                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
-                    && loop_pc.integrity == IntegrityLevel::Untrusted
-                {
+                let biba_blocked_conv = match spec.risk {
+                    RiskLevel::HighRisk => true,
+                    RiskLevel::LowWrite => !self.allow_untrusted_low_write,
+                    RiskLevel::ReadOnly => false,
+                };
+                if biba_blocked_conv && loop_pc.integrity == IntegrityLevel::Untrusted {
+
                     return Err(ACTPError::preflight(
                         "IFC_INTEGRITY_BLOCK",
                         format!("Untrusted converge() cannot invoke write tool '{full}'."),
@@ -671,7 +689,9 @@ impl ACTPBroker {
                 validate_tool_args(spec, &args_val)?;
 
                 // Atomic per-key idempotency for LowWrite & HighRisk tools
-                if matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk) {
+                let use_idempotency = matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
+                    && (!self.idempotency_require_scope || opts.idempotency_scope.is_some());
+                if use_idempotency {
                     let idem_key = compute_idem_key(&self.session_id, &full, &args_val, opts.idempotency_scope.as_deref());
                     let key_lock = {
                         let mut store = self.idem.lock().unwrap();
@@ -945,10 +965,15 @@ impl ACTPBroker {
                 let obj = tval
                     .as_object()
                     .ok_or_else(|| ACTPError::new("TYPE_ERROR", "get(obj, 'key') expects a JSON object."))?;
-                let field_val = obj
-                    .get(key)
-                    .cloned()
-                    .ok_or_else(|| ACTPError::new("KEY_ERROR", format!("Key '{key}' not found in object.")))?;
+                let field_val = obj.get(key).cloned().ok_or_else(|| {
+                    let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+                    keys.sort_unstable();
+                    let preview: Vec<&str> = keys.into_iter().take(16).collect();
+                    ACTPError::new(
+                        "KEY_ERROR",
+                        format!("Key '{key}' not found in object. Available keys: {:?}", preview),
+                    )
+                })?;
                 let cap = self.heap.lock().unwrap().put(field_val.clone(), tlbl.clone(), false)?;
                 Ok((cap, field_val, tlbl))
             }
@@ -1054,6 +1079,14 @@ impl ACTPBroker {
                 Ok((Value::Array(out), in_lbl))
             }
             PipeOp::Limit(n) => Ok((Value::Array(rows.into_iter().take(*n).collect()), in_lbl)),
+            PipeOp::Slice { start, end } => {
+                let len = rows.len();
+                let s = (*start).min(len);
+                let e = end.unwrap_or(len).min(len);
+                let sliced = if s < e { rows[s..e].to_vec() } else { Vec::new() };
+                Ok((Value::Array(sliced), in_lbl))
+            }
+            PipeOp::First => Ok((rows.into_iter().next().unwrap_or(Value::Null), in_lbl)),
             PipeOp::Join { right_var, on_field } => {
                 let (_, rval, rlbl) = env
                     .get(right_var)

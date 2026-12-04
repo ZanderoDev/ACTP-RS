@@ -509,3 +509,106 @@ fn s17_get_field_single_dict_select_and_untrusted_withholding() {
     let r3 = b.run(r#"return web.untrusted()"#);
     assert!(r3.ok && r3.content_withheld && r3.val.is_none());
 }
+
+#[test]
+fn c04_desktop_policy_slice_first_and_implicit_return() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let mut b = ACTPBroker::new("desktop_agent");
+    b.idempotency_require_scope = true;
+    b.allow_untrusted_low_write = true;
+
+    let clicks = Arc::new(AtomicUsize::new(0));
+    let clicks_c = Arc::clone(&clicks);
+
+    b.register_tool(ToolSpec::read_only(
+        "desktop.state",
+        IntegrityLevel::Untrusted,
+        ReaderSet::Public,
+        |_| {
+            Ok(json!({
+                "snapshot_id": "snap-42",
+                "nodes": [
+                    {"id": 1, "role": "button", "name": "Cancel"},
+                    {"id": 2, "role": "button", "name": "Save"},
+                    {"id": 3, "role": "entry", "name": "Search"}
+                ]
+            }))
+        },
+    ));
+    b.register_tool(
+        ToolSpec::read_only(
+            "desktop.click",
+            IntegrityLevel::Trusted,
+            ReaderSet::Public,
+            move |args| {
+                let n = clicks_c.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(json!({"clicked": n, "args": args}))
+            },
+        )
+        .with_risk(RiskLevel::LowWrite)
+        .with_egress("desktop_agent"),
+    );
+    b.register_tool(
+        ToolSpec::read_only(
+            "desktop.run_shell",
+            IntegrityLevel::Untrusted,
+            ReaderSet::Public,
+            |_| Ok(json!({"ran": true})),
+        )
+        .with_risk(RiskLevel::HighRisk)
+        .with_egress("desktop_agent"),
+    );
+
+    // 1. Bare statement + implicit return + repeated LowWrite without idempotency_scope executes every time
+    let r1 = b.run(r#"desktop.click(x=10, y=20)"#);
+    let r2 = b.run(r#"desktop.click(x=10, y=20)"#);
+    assert!(r1.ok && r2.ok);
+    assert_eq!(r1.val.as_ref().unwrap()["clicked"], 1);
+    assert_eq!(r2.val.as_ref().unwrap()["clicked"], 2);
+    assert_eq!(clicks.load(Ordering::SeqCst), 2);
+
+    // 2. Explicit idempotency_scope STILL deduplicates
+    let opts = RunOptions {
+        approval_tokens: Vec::new(),
+        idempotency_scope: Some("once".to_string()),
+    };
+    let r3 = b.run_with_options(r#"desktop.click(x=10, y=20)"#, opts.clone());
+    let r4 = b.run_with_options(r#"desktop.click(x=10, y=20)"#, opts);
+    assert!(r3.ok && r4.ok);
+    assert_eq!(r3.val.as_ref().unwrap()["clicked"], 3);
+    assert_eq!(r4.val.as_ref().unwrap()["clicked"], 3);
+    assert_eq!(clicks.load(Ordering::SeqCst), 3);
+
+    // 3. slice() + first() + Untrusted observation -> LowWrite GUI action succeeds
+    let flow = b.run(
+        r#"
+s = desktop.state()
+sid = get(s, "snapshot_id")
+btn = get(s, "nodes") | filter(role == "button") | slice(1, 2) | first()
+nid = get(btn, "id")
+desktop.click(element_index=nid, snapshot_id=sid)
+"#,
+    );
+    assert!(flow.ok, "expected observe->act flow ok, got: {:?}", flow.error);
+    assert_eq!(flow.val.as_ref().unwrap()["args"]["element_index"], 2);
+    assert_eq!(flow.val.as_ref().unwrap()["args"]["snapshot_id"], "snap-42");
+
+    // 4. Untrusted observation -> HighRisk sink is STILL strictly blocked
+    let blocked = b.run(
+        r#"
+s = desktop.state()
+sid = get(s, "snapshot_id")
+return desktop.run_shell(command=sid)
+"#,
+    );
+    assert!(!blocked.ok);
+    assert_eq!(blocked.code.as_deref(), Some("IFC_INTEGRITY_BLOCK"));
+
+    // 5. Missing key error lists available keys
+    let missing = b.run(r#"s = desktop.state(); return get(s, "nonexistent")"#);
+    assert!(!missing.ok);
+    assert_eq!(missing.code.as_deref(), Some("KEY_ERROR"));
+    assert!(missing.error.as_deref().unwrap_or("").contains("snapshot_id"));
+}

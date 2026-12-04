@@ -94,6 +94,8 @@ pub enum PipeOp {
     GroupCount(String),
     Sort { field: String, descending: bool },
     Limit(usize),
+    Slice { start: usize, end: Option<usize> },
+    First,
     Join { right_var: String, on_field: String },
     MapTemplate(String),
 }
@@ -530,6 +532,19 @@ impl Parser {
         if steps.is_empty() {
             return Err(ACTPError::compile("COMPILE_ERROR", "Empty ACTP-IR plan."));
         }
+        // Universal ergonomics: if a plan ends with an assignment (either an implicit bare
+        // expression `_expr` or a named variable like `r = desktop.click(...)`), automatically
+        // return its value so plans never fail solely due to a missing trailing `return`.
+        if let Some(Stmt::Assign { name, .. }) = steps.last() {
+            if name == "_expr" {
+                if let Some(Stmt::Assign { expr, .. }) = steps.pop() {
+                    steps.push(Stmt::Return(expr));
+                }
+            } else {
+                let last_name = name.clone();
+                steps.push(Stmt::Return(Expr::Var(last_name)));
+            }
+        }
         Ok(Plan { steps })
     }
 
@@ -547,10 +562,13 @@ impl Parser {
                 let expr = self.parse_expr(1)?;
                 Ok(Stmt::Assign { name, expr })
             }
-            other => Err(ACTPError::compile(
-                "COMPILE_ERROR",
-                format!("Expected assignment or return statement, got {other:?}."),
-            )),
+            _ => {
+                let expr = self.parse_expr(1)?;
+                Ok(Stmt::Assign {
+                    name: "_expr".to_string(),
+                    expr,
+                })
+            }
         }
     }
 
@@ -828,6 +846,29 @@ impl Parser {
                 };
                 PipeOp::Limit(n)
             }
+            "slice" => {
+                let first = match self.next() {
+                    Tok::Int(v) if v >= 0 => v as usize,
+                    _ => return Err(ACTPError::compile("COMPILE_ERROR", "slice() expects non-negative integer(s): slice(n) or slice(start, end).")),
+                };
+                if *self.peek() == Tok::Comma {
+                    self.next();
+                    let second = match self.next() {
+                        Tok::Int(v) if v >= 0 => v as usize,
+                        _ => return Err(ACTPError::compile("COMPILE_ERROR", "slice(start, end) end must be a non-negative integer.")),
+                    };
+                    PipeOp::Slice {
+                        start: first,
+                        end: Some(second),
+                    }
+                } else {
+                    PipeOp::Slice {
+                        start: 0,
+                        end: Some(first),
+                    }
+                }
+            }
+            "first" => PipeOp::First,
             "join" => {
                 let right_var = match self.next() {
                     Tok::Ident(v) => v,
