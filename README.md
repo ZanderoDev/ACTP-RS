@@ -7,7 +7,7 @@
 - **Author:** M. Ilham Mufid
 - **License:** MIT
 - **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old—install via `rustup`).
-- **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **19 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
+- **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **23 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
 
 ## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
@@ -19,7 +19,7 @@ Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench
 | **Broker latency p95 / p99** | `0.925 ms` / `1.213 ms` | **`0.1743 ms` / `0.1815 ms`** | **5.3×–6.7× faster** |
 | **Linear regex `\w*\w?\w?x` (4,096 chars, 1,000-iter median)** | `9,960 µs` (Python NFA) | **`6.33 µs`** (`3.18 µs` at 2,048c; **1.99×** linear) | **~1,570× faster** than Python NFA |
 | **Linear regex `.*a?a?a?a?a?a?a?a?x` (4,096 chars, 1,000-iter median)** | `24,640 µs` (Python NFA) | **`6.33 µs`** (`3.18 µs` at 2,048c; **1.99×** linear) | **~3,890× faster** than Python NFA |
-| **`ACTP-SGIE` 1,000-tool catalog (16 queries; expanded Rust lexicon)** | `5.95 ms` (`87.5%` Hard Sem R@5) | **`1.1128 ms`** (`100.0%` R@5 on in-lexicon queries) | **5.3× faster** (recall not directly comparable; Rust uses expanded anchor lexicon) |
+| **`ACTP-SGIE` 1,000-tool catalog (16 queries; expanded Rust lexicon)** | `5.95 ms` (`87.5%` Hard Sem R@5) | **`0.8875 ms`** (`100.0%` R@5 on in-lexicon queries) | **5.3× faster** (recall not directly comparable; Rust uses expanded anchor lexicon) |
 | **20k-row `filter+join+sort+spillover` (256 KB RAM cap)** | `63.31 ms` (1 spill) | **`71.95 ms`** (5 SQLite WAL spills) | Comparable (dominated by SQLite WAL spillover I/O) |
 | **20-thread TOCTOU idempotency race** | `WINS=1` | **`WINS=1`** | 100% atomic |
 | **Cross-language parity (`scripts/parity_test.py`)** | Reference | **8/8 identical** | Verified against `actp-cli --stdio` |
