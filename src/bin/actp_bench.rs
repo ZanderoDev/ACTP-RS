@@ -118,6 +118,13 @@ fn main() {
     let (_, spills, _) = b_20k.cas_stats();
     let _ = fs::remove_file(&tmp_db);
     println!("[2/5] 20,000-row filter+join+sort+spillover (256 KB cap): {ms_20k:.3} ms (spills={spills})");
+    // Fused IndexedView zero-copy 20,000-row filter + sort + slice(0, 10)
+    let plan_20k_view = r#"return logs.bulk() | filter(level == "ERROR") | sort("latency_ms", desc=True) | slice(0, 10)"#;
+    let t0_v = Instant::now();
+    let out_v = b_20k.run(plan_20k_view);
+    let ms_20k_view = t0_v.elapsed().as_secs_f64() * 1000.0;
+    assert!(out_v.ok, "20k IndexedView pipeline failed: {:?}", out_v.error);
+    println!("[2b/5] 20,000-row IndexedView zero-copy filter+sort+slice(10): {ms_20k_view:.3} ms");
 
     // 3. Linear-time regex torture test: 20 warmup + median of 1,000 iterations (no cold-cache artifacts!)
     let evil_patterns = [r"(a+)+$", r"\w*\w?\w?x", r".*a?a?a?a?a?a?a?a?x"];

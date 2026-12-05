@@ -1,4 +1,4 @@
-use crate::cas::{scrub_secrets, CASHeap, SQLiteCASBackend};
+use crate::cas::{scrub_secrets, CASHeap, CasCollection, SQLiteCASBackend};
 use crate::error::{ACTPError, ACTPResult};
 use crate::ifc::{now_unix_secs, ApprovalToken, IFCLabel, IntegrityLevel, ReaderSet, RiskLevel};
 use crate::ir::{
@@ -504,17 +504,21 @@ impl ACTPBroker {
                     let vl = self.preflight_expr(v_expr, env, pc, p_hash, tokens)?;
                     combined = combined.join(&vl);
                 }
-                // Biba Integrity: Untrusted data or Untrusted PC cannot flow into blocked write/high-risk sinks
-                let biba_blocked_risk = match spec.risk {
-                    RiskLevel::HighRisk => true,
-                    RiskLevel::LowWrite => !self.allow_untrusted_low_write,
+                // 3-Tier Biba Integrity (preserving desktop allow_untrusted_low_write policy):
+                // - LowWrite allows Trusted & SanitizedStructural (blocks Untrusted unless allow_untrusted_low_write)
+                // - HighRisk requires Trusted (blocks Untrusted AND SanitizedStructural to stop Within-Schema Value Poisoning)
+                let integrity_violation = match spec.risk {
+                    RiskLevel::HighRisk => combined.integrity != IntegrityLevel::Trusted,
+                    RiskLevel::LowWrite => !self.allow_untrusted_low_write && combined.integrity == IntegrityLevel::Untrusted,
                     RiskLevel::ReadOnly => false,
                 };
-                if biba_blocked_risk && combined.integrity == IntegrityLevel::Untrusted {
-
+                if integrity_violation {
                     return Err(ACTPError::preflight(
                         "IFC_INTEGRITY_BLOCK",
-                        format!("Untrusted data/PC cannot invoke write/high-risk tool '{full}'."),
+                        format!(
+                            "{:?} data/PC cannot invoke {:?} tool '{full}'.",
+                            combined.integrity, spec.risk
+                        ),
                     ));
                 }
                 // Confidentiality: Restricted data or Restricted PC cannot egress to unauthorized principal
@@ -594,11 +598,11 @@ impl ACTPBroker {
                     ));
                 }
                 let biba_blocked_conv = match spec.risk {
-                    RiskLevel::HighRisk => true,
-                    RiskLevel::LowWrite => !self.allow_untrusted_low_write,
+                    RiskLevel::HighRisk => loop_pc.integrity != IntegrityLevel::Trusted,
+                    RiskLevel::LowWrite => !self.allow_untrusted_low_write && loop_pc.integrity == IntegrityLevel::Untrusted,
                     RiskLevel::ReadOnly => false,
                 };
-                if biba_blocked_conv && loop_pc.integrity == IntegrityLevel::Untrusted {
+                if biba_blocked_conv {
 
                     return Err(ACTPError::preflight(
                         "IFC_INTEGRITY_BLOCK",
@@ -617,9 +621,13 @@ impl ACTPBroker {
                         format!("q_extract schema entropy {bits:.2} bits exceeds per-call cap {:.2}.", self.max_q_entropy_per_call),
                     ));
                 }
-                // Declassifies Integrity (Untrusted -> Trusted) via bounded entropy, preserves Readers!
+                // Declassifies Integrity (Untrusted -> SanitizedStructural) via bounded entropy, preserves Readers!
                 Ok(IFCLabel {
-                    integrity: IntegrityLevel::Trusted,
+                    integrity: if tlbl.integrity == IntegrityLevel::Trusted && pc.integrity == IntegrityLevel::Trusted {
+                        IntegrityLevel::Trusted
+                    } else {
+                        IntegrityLevel::SanitizedStructural
+                    },
                     readers: tlbl.readers.join(&pc.readers),
                 })
             }
@@ -776,23 +784,15 @@ impl ACTPBroker {
                 let cap = self.heap.lock().unwrap().put(raw_res.clone(), out_lbl.clone(), false)?;
                 Ok((cap, raw_res, out_lbl))
             }
-            Expr::Pipe { input, op } => {
-                let (_, in_val, in_lbl) = self.eval_expr(
-                    input,
+            Expr::Pipe { .. } => {
+                let (_, out_val, out_lbl, _) = self.eval_pipe_chain_indexed(
+                    expr,
                     env,
                     pc,
                     opts,
                     saga_log,
                     regex_chars_scanned,
                     plan_q_bits,
-                    start,
-                )?;
-                let (out_val, out_lbl) = self.exec_pipe_op(
-                    op,
-                    in_val,
-                    in_lbl,
-                    env,
-                    regex_chars_scanned,
                     start,
                 )?;
                 let cap = self.heap.lock().unwrap().put(out_val.clone(), out_lbl.clone(), false)?;
@@ -919,7 +919,11 @@ impl ACTPBroker {
                 *plan_q_bits += bits;
                 let extracted = deterministic_q_extract(&tval, schema)?;
                 let out_lbl = IFCLabel {
-                    integrity: IntegrityLevel::Trusted,
+                    integrity: if tlbl.integrity == IntegrityLevel::Trusted && pc.integrity == IntegrityLevel::Trusted {
+                        IntegrityLevel::Trusted
+                    } else {
+                        IntegrityLevel::SanitizedStructural
+                    },
                     readers: tlbl.readers.join(&pc.readers),
                 };
                 let cap = self.heap.lock().unwrap().put(extracted.clone(), out_lbl.clone(), false)?;
@@ -978,6 +982,158 @@ impl ACTPBroker {
                 Ok((cap, field_val, tlbl))
             }
         }
+    }
+
+
+    fn eval_pipe_chain_indexed(
+        &self,
+        expr: &Expr,
+        env: &HashMap<String, (String, Value, IFCLabel)>,
+        pc: &IFCLabel,
+        opts: &RunOptions,
+        saga_log: &mut Vec<(String, Value, ToolHandler)>,
+        regex_chars_scanned: &mut usize,
+        plan_q_bits: &mut f64,
+        start: Instant,
+    ) -> ACTPResult<(Option<CasCollection>, Value, IFCLabel, String)> {
+        let mut ops: Vec<&PipeOp> = Vec::new();
+        let mut cur = expr;
+        while let Expr::Pipe { input, op } = cur {
+            ops.push(op);
+            cur = input;
+        }
+        ops.reverse();
+
+        let (base_cap, base_val, mut lbl) = self.eval_expr(
+            cur,
+            env,
+            pc,
+            opts,
+            saga_log,
+            regex_chars_scanned,
+            plan_q_bits,
+            start,
+        )?;
+        let mut cur_cid = base_cap.clone();
+        let mut view: Option<CasCollection> = match base_val {
+            Value::Array(arr) => {
+                if arr.len() > self.max_rows {
+                    return Err(ACTPError::new(
+                        "BUDGET_EXCEEDED",
+                        format!("Input row count {} exceeds max_rows {}.", arr.len(), self.max_rows),
+                    ));
+                }
+                Some(CasCollection::from_vec(arr))
+            }
+            other => {
+                let mut v = other;
+                for op in ops {
+                    let (nv, nl) = self.exec_pipe_op(op, v, lbl, env, regex_chars_scanned, start)?;
+                    v = nv;
+                    lbl = nl;
+                }
+                return Ok((None, v, lbl, cur_cid));
+            }
+        };
+
+        for op in ops {
+            if start.elapsed() > self.plan_timeout {
+                return Err(ACTPError::new("EXECUTION_TIMEOUT", "Pipe chain exceeded plan timeout."));
+            }
+            match op {
+                PipeOp::Filter(pred) => {
+                    let col = view.take().unwrap();
+                    let mut compiled_regexes: HashMap<String, regex::Regex> = HashMap::new();
+                    collect_pred_regexes(pred, &mut compiled_regexes)?;
+                    let (parent_cid, base, prev_indices) = col.base_and_indices(&cur_cid);
+                    let mut next_indices = Vec::with_capacity(prev_indices.len() / 2 + 1);
+                    for idx in prev_indices {
+                        if start.elapsed() > self.plan_timeout {
+                            return Err(ACTPError::new("EXECUTION_TIMEOUT", "filter() exceeded plan timeout."));
+                        }
+                        if let Some(row) = base.get(idx as usize) {
+                            if eval_pred(pred, row, &compiled_regexes, regex_chars_scanned, self.max_regex_scan_chars)? {
+                                next_indices.push(idx);
+                            }
+                        }
+                    }
+                    cur_cid = CasCollection::view_cid(&parent_cid, "filter", &next_indices);
+                    view = Some(CasCollection::IndexedView {
+                        parent_cid,
+                        base,
+                        indices: next_indices,
+                    });
+                }
+                PipeOp::Sort { field, descending } => {
+                    let col = view.take().unwrap();
+                    let (parent_cid, base, mut indices) = col.base_and_indices(&cur_cid);
+                    indices.sort_by(|&a, &b| {
+                        let ord = cmp_json_opt(
+                            base.get(a as usize).and_then(|r| r.get(field)),
+                            base.get(b as usize).and_then(|r| r.get(field)),
+                        );
+                        if *descending { ord.reverse() } else { ord }
+                    });
+                    cur_cid = CasCollection::view_cid(&parent_cid, "sort", &indices);
+                    view = Some(CasCollection::IndexedView {
+                        parent_cid,
+                        base,
+                        indices,
+                    });
+                }
+                PipeOp::Limit(n) => {
+                    let col = view.take().unwrap();
+                    let (parent_cid, base, mut indices) = col.base_and_indices(&cur_cid);
+                    indices.truncate(*n);
+                    cur_cid = CasCollection::view_cid(&parent_cid, "limit", &indices);
+                    view = Some(CasCollection::IndexedView {
+                        parent_cid,
+                        base,
+                        indices,
+                    });
+                }
+                PipeOp::Slice { start: s_idx, end: e_idx } => {
+                    let col = view.take().unwrap();
+                    let (parent_cid, base, indices) = col.base_and_indices(&cur_cid);
+                    let len = indices.len();
+                    let s = (*s_idx).min(len);
+                    let e = e_idx.unwrap_or(len).min(len);
+                    let sliced = if s < e { indices[s..e].to_vec() } else { Vec::new() };
+                    cur_cid = CasCollection::view_cid(&parent_cid, "slice", &sliced);
+                    view = Some(CasCollection::IndexedView {
+                        parent_cid,
+                        base,
+                        indices: sliced,
+                    });
+                }
+                PipeOp::Count => {
+                    let col = view.take().unwrap();
+                    return Ok((None, Value::Number((col.len() as u64).into()), lbl, cur_cid));
+                }
+                PipeOp::First => {
+                    let col = view.take().unwrap();
+                    let first = col.get_row(0).cloned().unwrap_or(Value::Null);
+                    return Ok((None, first, lbl, cur_cid));
+                }
+                other_op => {
+                    let mat = view.take().unwrap().materialize();
+                    let (nv, nl) = self.exec_pipe_op(other_op, Value::Array(mat), lbl, env, regex_chars_scanned, start)?;
+                    lbl = nl;
+                    match nv {
+                        Value::Array(arr) => {
+                            view = Some(CasCollection::from_vec(arr));
+                        }
+                        scalar => {
+                            return Ok((None, scalar, lbl, cur_cid));
+                        }
+                    }
+                }
+            }
+        }
+
+        let final_col = view.unwrap();
+        let materialized = Value::Array(final_col.materialize());
+        Ok((Some(final_col), materialized, lbl, cur_cid))
     }
 
     fn exec_pipe_op(

@@ -353,3 +353,74 @@ pub fn scrub_secrets(val: &Value, secrets: &[String]) -> Value {
         other => other.clone(),
     }
 }
+
+
+/// Zero-copy collection view for pipe chains (`filter`, `sort`, `slice`, `limit`, `first`, `count`).
+/// Avoids cloning 20,000+ JSON `Value` rows across intermediate pipeline steps.
+#[derive(Debug, Clone)]
+pub enum CasCollection {
+    Materialized(Arc<Vec<Value>>),
+    IndexedView {
+        parent_cid: String,
+        base: Arc<Vec<Value>>,
+        indices: Vec<u32>,
+    },
+}
+
+impl CasCollection {
+    pub fn from_vec(rows: Vec<Value>) -> Self {
+        Self::Materialized(Arc::new(rows))
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Materialized(v) => v.len(),
+            Self::IndexedView { indices, .. } => indices.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn get_row(&self, pos: usize) -> Option<&Value> {
+        match self {
+            Self::Materialized(v) => v.get(pos),
+            Self::IndexedView { base, indices, .. } => indices.get(pos).and_then(|&i| base.get(i as usize)),
+        }
+    }
+
+    pub fn base_and_indices(&self, fallback_cid: &str) -> (String, Arc<Vec<Value>>, Vec<u32>) {
+        match self {
+            Self::Materialized(v) => {
+                let idxs = (0..v.len() as u32).collect();
+                (fallback_cid.to_string(), v.clone(), idxs)
+            }
+            Self::IndexedView { parent_cid, base, indices } => {
+                (parent_cid.clone(), base.clone(), indices.clone())
+            }
+        }
+    }
+
+    pub fn materialize(&self) -> Vec<Value> {
+        match self {
+            Self::Materialized(v) => (**v).clone(),
+            Self::IndexedView { base, indices, .. } => {
+                indices.iter().filter_map(|&i| base.get(i as usize).cloned()).collect()
+            }
+        }
+    }
+
+    /// Compute compact CID for an IndexedView from (parent_cid || op_tag || indices bytes) in O(|indices|).
+    pub fn view_cid(parent_cid: &str, op_tag: &str, indices: &[u32]) -> String {
+        let mut h = Sha256::new();
+        h.update(parent_cid.as_bytes());
+        h.update(b"|");
+        h.update(op_tag.as_bytes());
+        h.update(b"|");
+        for &idx in indices {
+            h.update(idx.to_le_bytes());
+        }
+        hex::encode(h.finalize())[..32].to_string()
+    }
+}

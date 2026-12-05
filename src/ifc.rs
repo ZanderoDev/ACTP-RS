@@ -6,19 +6,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 type HmacSha256 = Hmac<Sha256>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum IntegrityLevel {
-    Trusted,
-    Untrusted,
+    /// User prompt or cryptographically authenticated internal source.
+    Trusted = 0,
+    /// Output of entropy-bounded q_extract: free of instruction injection,
+    /// but scalar value provenance is external (allowed in LowWrite, blocked in HighRisk).
+    SanitizedStructural = 1,
+    /// Raw external / unverified data (blocked from LowWrite and HighRisk).
+    Untrusted = 2,
 }
 
 impl IntegrityLevel {
-    /// Biba integrity meet: Untrusted taints Trusted.
+    /// 3-Tier Biba integrity meet: lower integrity (higher ordinal) dominates.
     pub fn join(self, other: Self) -> Self {
-        match (self, other) {
-            (Self::Trusted, Self::Trusted) => Self::Trusted,
-            _ => Self::Untrusted,
-        }
+        if self >= other { self } else { other }
     }
 }
 
