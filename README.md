@@ -14,7 +14,7 @@
 
 Watch the 60-second architecture & benchmark overview of ACTP-Rust (Pure Rust Workspace, Native Broker, Linear-Time Regex, and 20-Thread TOCTOU Safety):
 
-https://github.com/user-attachments/assets/9038ba1e-c817-4049-b1f4-b3447e1ee4ba
+https://github.com/user-attachments/assets/1bcfaf46-3a93-42a9-95ca-8eb6d3ec5c9d
 
 ## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
