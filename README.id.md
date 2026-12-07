@@ -9,6 +9,15 @@
 - **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama—pasang lewat `rustup`).
 - **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **23 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
 
+
+## Video Ringkasan Arsitektur (60 Detik)
+
+Tonton ringkasan 60 detik arsitektur & benchmark ACTP-Rust (Pure Rust Workspace, Native Broker, Linear-Time Regex, dan 20-Thread TOCTOU Safety):
+
+https://github.com/ZanderoDev/ACTP-Rust/raw/main/assets/actp-rs-explainer-1080p.mp4
+
+*(Local file: [`assets/actp-rs-explainer-1080p.mp4`](assets/actp-rs-explainer-1080p.mp4))*
+
 ## Hasil Benchmark Setara (*Apples-to-Apples*, `--release` vs. Python Stdlib)
 
 Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`, data mentah di [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)). Rasio nyata bervariasi per mesin (pengujian independen di mesin lain mencatat `~3,0–3,6×` untuk uji broker 500 plan).

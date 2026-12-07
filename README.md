@@ -9,6 +9,15 @@
 - **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old—install via `rustup`).
 - **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **23 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
 
+
+## Overview Video (60s)
+
+Watch the 60-second architecture & benchmark overview of ACTP-Rust (Pure Rust Workspace, Native Broker, Linear-Time Regex, and 20-Thread TOCTOU Safety):
+
+https://github.com/ZanderoDev/ACTP-Rust/raw/main/assets/actp-rs-explainer-1080p.mp4
+
+*(Local file: [`assets/actp-rs-explainer-1080p.mp4`](assets/actp-rs-explainer-1080p.mp4))*
+
 ## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
 Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench`, raw JSON in [`results/rust_benchmark_results.json`](results/rust_benchmark_results.json)). Actual ratios vary by CPU and system load (independent verification on another machine observed `~3.0–3.6×` on the 500-plan broker test).
