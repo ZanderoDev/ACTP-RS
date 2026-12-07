@@ -10,11 +10,9 @@
 - **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **23 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
 
 
-## Overview Video (60s)
+## Overview Video
 
-Watch the 60-second architecture & benchmark overview of ACTP-Rust (Pure Rust Workspace, Native Broker, Linear-Time Regex, and 20-Thread TOCTOU Safety):
-
-https://github.com/user-attachments/assets/1bcfaf46-3a93-42a9-95ca-8eb6d3ec5c9d
+<img width="600" height="338" alt="ACTP" src="https://github.com/user-attachments/assets/dad65daa-a351-4667-8f1a-d6840f81ddbf" />
 
 ## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
