@@ -58,5 +58,5 @@ fn main() {
         lats.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
     lats.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    println!("  [BENCH] ACTP-Rust native McpStdioAdapter 50x p50={:.3} ms, p95={:.3} ms", lats[25], lats[47]);
+    println!("  [BENCH] ACTP-RS native McpStdioAdapter 50x p50={:.3} ms, p95={:.3} ms", lats[25], lats[47]);
 }

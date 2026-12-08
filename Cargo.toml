@@ -3,10 +3,12 @@ name = "actp-rs"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.77"
-authors = ["M.ilham Mufid"]
+authors = ["M. Ilham Mufid"]
 description = "ACTP (Algebraic Capability Transport Protocol) — 100% pure Rust broker, Dual-Lattice IFC, HMAC-CAS, linear-time regex, and SGIE discovery."
-license = "MIT"
+license = "Apache-2.0"
 readme = "README.md"
+repository = "https://github.com/ZanderoDev/ACTP-RS"
+homepage = "https://github.com/ZanderoDev/ACTP-RS"
 
 [lib]
 name = "actp_rs"

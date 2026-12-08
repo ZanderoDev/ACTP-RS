@@ -23,7 +23,7 @@ impl Drop for McpProcess {
     }
 }
 
-/// Native MCP JSON-RPC 2.0 over stdio adapter for ACTP-Rust with:
+/// Native MCP JSON-RPC 2.0 over stdio adapter for ACTP-RS with:
 /// - `initialize` + `notifications/initialized` handshake (MCP 2025-03-26)
 /// - SHA-256 rug-pull tool definition pinning
 /// - Fail-closed `IntegrityLevel::Untrusted` default (or optional `AutoGate` policy inference)

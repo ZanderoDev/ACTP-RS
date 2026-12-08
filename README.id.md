@@ -5,16 +5,16 @@
 **ACTP-rs** adalah **port inti broker 100% Rust murni** dari **ACTP** (*Algebraic Capability Transport Protocol*), dibangun sebagai pendamping berkecepatan tinggi, aman memori, dan bebas GIL untuk repositori referensi Python stdlib (`ZanderoDev/ACTP`).
 
 - **Penulis:** M. Ilham Mufid
-- **Lisensi:** MIT
+- **Lisensi:** Apache-2.0
 - **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama—pasang lewat `rustup`).
 - **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **23 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
 
 
 ## Video Ringkasan Arsitektur (60 Detik)
 
-Tonton ringkasan 60 detik arsitektur & benchmark ACTP-Rust (Pure Rust Workspace, Native Broker, Linear-Time Regex, dan 20-Thread TOCTOU Safety):
+Tonton ringkasan 60 detik arsitektur & benchmark ACTP-RS (Pure Rust Workspace, Native Broker, Linear-Time Regex, dan 20-Thread TOCTOU Safety):
 
-https://github.com/ZanderoDev/ACTP-Rust/raw/main/assets/actp-rs-explainer-1080p.mp4
+https://github.com/ZanderoDev/ACTP-RS/raw/main/assets/actp-rs-explainer-1080p.mp4
 
 *(Local file: [`assets/actp-rs-explainer-1080p.mp4`](assets/actp-rs-explainer-1080p.mp4))*
 

@@ -5,7 +5,7 @@
 **ACTP-rs** is a **100% pure Rust core broker port** of **ACTP** (*Algebraic Capability Transport Protocol*), built as a high-throughput, memory-safe, zero-GIL companion to the Python stdlib reference repository (`ZanderoDev/ACTP`).
 
 - **Author:** M. Ilham Mufid
-- **License:** MIT
+- **License:** Apache-2.0
 - **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old—install via `rustup`).
 - **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **23 conformance & adversarial tests** (versus 73 standalone probes in the Python reference).
 
