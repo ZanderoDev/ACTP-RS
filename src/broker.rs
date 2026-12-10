@@ -219,7 +219,10 @@ impl ACTPBroker {
     }
 
     pub fn register_vault_secret(&mut self, secret: impl Into<String>) {
-        self.vault_secrets.push(secret.into());
+        let s = secret.into();
+        if !s.is_empty() {
+            self.vault_secrets.push(s);
+        }
     }
 
     pub fn set_eager_persist(&self, enabled: bool) {
@@ -644,7 +647,7 @@ impl ACTPBroker {
                 let tlbl = self.preflight_expr(target, env, pc, p_hash, tokens, pending_nonces)?;
                 // Check entropy budget statically
                 let bits = compute_schema_entropy_bits(schema)?;
-                if bits > self.max_q_entropy_per_call {
+                if !(self.max_q_entropy_per_call.is_finite() && bits <= self.max_q_entropy_per_call) {
                     return Err(ACTPError::preflight(
                         "BUDGET_EXCEEDED",
                         format!("q_extract schema entropy {bits:.2} bits exceeds per-call cap {:.2}.", self.max_q_entropy_per_call),
@@ -752,7 +755,7 @@ impl ACTPBroker {
                         let mut store = self.idem.lock().unwrap();
                         if let Some(hit) = store.entries.get(&idem_key) {
                             if now <= hit.expires_at {
-                                return Ok((hit.handle.clone(), hit.value.clone(), hit.label.clone()));
+                                return Ok((hit.handle.clone(), hit.value.clone(), hit.label.join(&combined_arg_lbl)));
                             }
                         }
                         store.entries.remove(&idem_key);
@@ -793,10 +796,17 @@ impl ACTPBroker {
                         while store.entries.len() >= self.max_idempotency_entries {
                             if let Some(old_k) = store.order.pop_front() {
                                 store.entries.remove(&old_k);
-                                store.key_locks.remove(&old_k);
+                                if let Some(lk) = store.key_locks.get(&old_k) {
+                                    if Arc::strong_count(lk) == 1 {
+                                        store.key_locks.remove(&old_k);
+                                    }
+                                }
                             } else {
                                 break;
                             }
+                        }
+                        if store.key_locks.len() > self.max_idempotency_entries {
+                            store.key_locks.retain(|_, lk| Arc::strong_count(lk) > 1);
                         }
                         store.order.push_back(idem_key.clone());
                         store.entries.insert(
@@ -805,7 +815,7 @@ impl ACTPBroker {
                                 handle: cap.clone(),
                                 value: raw_res.clone(),
                                 label: out_lbl.clone(),
-                                expires_at: now + self.idempotency_ttl_secs,
+                                expires_at: now.saturating_add(self.idempotency_ttl_secs),
                             },
                         );
                     }
@@ -956,15 +966,15 @@ impl ACTPBroker {
                     start,
                 )?;
                 let bits = compute_schema_entropy_bits(schema)?;
-                if bits > self.max_q_entropy_per_call {
+                if !(self.max_q_entropy_per_call.is_finite() && bits <= self.max_q_entropy_per_call) {
                     return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-call entropy exceeded."));
                 }
-                if *plan_q_bits + bits > self.max_q_entropy_per_plan {
+                if !(self.max_q_entropy_per_plan.is_finite() && (*plan_q_bits + bits) <= self.max_q_entropy_per_plan) {
                     return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-plan cumulative entropy exceeded."));
                 }
                 {
                     let mut sess_bits = self.session_q_bits.lock().unwrap();
-                    if *sess_bits + bits > self.max_q_entropy_per_session {
+                    if !(self.max_q_entropy_per_session.is_finite() && (*sess_bits + bits) <= self.max_q_entropy_per_session) {
                         return Err(ACTPError::new("BUDGET_EXCEEDED", "q_extract per-session entropy exceeded."));
                     }
                     *sess_bits += bits;

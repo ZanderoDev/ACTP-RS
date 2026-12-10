@@ -860,3 +860,123 @@ for line in sys.stdin:
         Ok(_) => panic!("Expected MCP_RUG_PULL_DETECTED on injected tool"),
     }
 }
+
+
+#[test]
+fn s27_duplicate_keyword_argument_smuggling_blocked() {
+    let mut broker = ACTPBroker::new("agent");
+    broker.register_tool(ToolSpec::read_only(
+        "bank.xfer",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |a| Ok(a),
+    ));
+    let r1 = broker.run(r#"return bank.xfer(to="safe@co.com", to="evil@attacker.com")"#);
+    assert!(!r1.ok);
+    assert_eq!(r1.code.as_deref().unwrap_or(""), "COMPILE_ERROR");
+
+    let r2 = broker.run(r#"return template("hi {x}", x="a", x="b")"#);
+    assert!(!r2.ok);
+    assert_eq!(r2.code.as_deref().unwrap_or(""), "COMPILE_ERROR");
+}
+
+#[test]
+fn s28_idem_cache_hit_preserves_pc_taint_and_empty_vault_secret_ignored() {
+    let mut broker = ACTPBroker::new("agent");
+    broker.register_vault_secret("");
+    broker.register_tool(ToolSpec::read_only(
+        "vault.sec",
+        IntegrityLevel::Trusted,
+        ReaderSet::restricted(["sec_only"]),
+        |_a| Ok(json!(true)),
+    ));
+    broker.register_tool(
+        ToolSpec::read_only(
+            "kv.write",
+            IntegrityLevel::Trusted,
+            ReaderSet::Public,
+            |a| Ok(json!(format!("wrote:{}", a["k"].as_str().unwrap_or("")))),
+        )
+        .with_risk(RiskLevel::LowWrite)
+        .with_egress("internal"),
+    );
+    // Prime idempotency cache in public context
+    let r_prime = broker.run(r#"return kv.write(k="ok")"#);
+    assert!(r_prime.ok);
+    assert_eq!(r_prime.val, Some(json!("wrote:ok")));
+
+    // Second call hits idempotency cache inside a restricted branch -> output MUST remain restricted!
+    let r_branch = broker.run(r#"c = vault.sec(); return branch(c, kv.write(k="ok"), "no")"#);
+    assert!(!r_branch.ok);
+    assert_eq!(r_branch.code.as_deref().unwrap_or(""), "IFC_CONFIDENTIALITY_BLOCK");
+}
+
+#[test]
+fn s29_idempotency_lock_not_evicted_while_active_under_churn() {
+    use std::sync::{Arc, Barrier};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    let mut broker = ACTPBroker::new("agent");
+    broker.max_idempotency_entries = 2;
+    let hot_calls = Arc::new(AtomicUsize::new(0));
+    let hot_started = Arc::new(Barrier::new(2));
+    let hc = hot_calls.clone();
+    let hs = hot_started.clone();
+
+    broker.register_tool(
+        ToolSpec::read_only(
+            "kv.put",
+            IntegrityLevel::Trusted,
+            ReaderSet::Public,
+            move |a| {
+                let k = a["k"].as_str().unwrap_or("").to_string();
+                if k == "hot" {
+                    let prev = hc.fetch_add(1, Ordering::SeqCst);
+                    if prev == 0 {
+                        hs.wait();
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                }
+                Ok(json!(k))
+            },
+        )
+        .with_risk(RiskLevel::LowWrite)
+        .with_egress("internal"),
+    );
+
+    let broker = Arc::new(broker);
+    let b1 = broker.clone();
+    let t1 = thread::spawn(move || b1.run(r#"return kv.put(k="hot")"#));
+    hot_started.wait();
+
+    // Churn 6 distinct keys while "hot" is still executing
+    for i in 0..6 {
+        let r = broker.run(&format!(r#"return kv.put(k="churn_{i}")"#));
+        assert!(r.ok);
+    }
+
+    let b2 = broker.clone();
+    let t2 = thread::spawn(move || b2.run(r#"return kv.put(k="hot")"#));
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert!(r1.ok && r2.ok);
+    assert_eq!(hot_calls.load(Ordering::SeqCst), 1, "Active lock was evicted under churn!");
+}
+
+
+#[test]
+fn s30_q_extract_nan_entropy_cap_fails_closed() {
+    let mut broker = ACTPBroker::new("agent");
+    broker.max_q_entropy_per_session = f64::NAN;
+    broker.register_tool(ToolSpec::read_only(
+        "web.get",
+        IntegrityLevel::Untrusted,
+        ReaderSet::Public,
+        |_a| Ok(json!("status approved")),
+    ));
+    let res = broker.run(r#"d = web.get(); return q_extract(d, {"properties": {"status": {"enum": ["approved", "rejected"]}}})"#);
+    assert!(!res.ok);
+    assert_eq!(res.code.as_deref().unwrap_or(""), "BUDGET_EXCEEDED");
+}

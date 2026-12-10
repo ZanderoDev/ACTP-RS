@@ -724,6 +724,7 @@ impl Parser {
                     // Validate template syntax at compile time
                     safe_template_render(&fmt, &HashMap::new())?;
                     let mut kwargs = Vec::new();
+                    let mut seen_kw = std::collections::HashSet::new();
                     while *self.peek() == Tok::Comma {
                         self.next();
                         if *self.peek() == Tok::RParen {
@@ -733,6 +734,9 @@ impl Parser {
                             Tok::Ident(s) => s,
                             _ => return Err(ACTPError::compile("COMPILE_ERROR", "Expected keyword arg name in template().")),
                         };
+                        if !seen_kw.insert(k.clone()) {
+                            return Err(ACTPError::compile("COMPILE_ERROR", format!("Duplicate keyword argument '{k}' in template().")));
+                        }
                         self.expect(Tok::Eq)?;
                         let v = self.parse_expr(depth + 1)?;
                         kwargs.push((k, v));
@@ -749,11 +753,15 @@ impl Parser {
                     };
                     self.expect(Tok::LParen)?;
                     let mut kwargs = Vec::new();
+                    let mut seen_kw = std::collections::HashSet::new();
                     while *self.peek() != Tok::RParen {
                         let k = match self.next() {
                             Tok::Ident(s) => s,
                             _ => return Err(ACTPError::compile("COMPILE_ERROR", "Tool arguments must be keyword arguments (k=v).")),
                         };
+                        if !seen_kw.insert(k.clone()) {
+                            return Err(ACTPError::compile("COMPILE_ERROR", format!("Duplicate keyword argument '{k}' in tool call.")));
+                        }
                         self.expect(Tok::Eq)?;
                         let v = self.parse_expr(depth + 1)?;
                         kwargs.push((k, v));
