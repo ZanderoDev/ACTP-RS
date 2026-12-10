@@ -57,8 +57,24 @@ pub fn canonicalize_text(input: &str) -> String {
     out
 }
 
+fn split_camel_case(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 8);
+    for (i, &ch) in chars.iter().enumerate() {
+        if i > 0 && ch.is_ascii_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).map(|c| c.is_ascii_lowercase()).unwrap_or(false);
+            if prev.is_ascii_lowercase() || prev.is_ascii_digit() || (prev.is_ascii_uppercase() && next_is_lower) {
+                out.push(' ');
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn tokenize_words(text: &str) -> Vec<String> {
-    canonicalize_text(text)
+    split_camel_case(&canonicalize_text(text))
         .to_lowercase()
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| s.len() >= 2)
@@ -237,39 +253,62 @@ pub struct AutoGate;
 
 impl AutoGate {
     pub fn classify(name: &str, description: &str, schema_keys: &[String]) -> AutoGateDecision {
-        let combined = canonicalize_text(&format!("{name} {description} {}", schema_keys.join(" ")))
-            .to_lowercase();
+        let raw = format!("{name} {description} {}", schema_keys.join(" "));
+        let normalized = split_camel_case(&canonicalize_text(&raw))
+            .to_lowercase()
+            .replace(['_', '-', '.'], " ");
+        let tokens: HashSet<String> = normalized
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|s| s.len() >= 2)
+            .map(|s| s.to_string())
+            .collect();
         let mut reasons = Vec::new();
         let mut high_risk = false;
         let mut low_write = false;
         let mut secret_conf = false;
 
         let high_risk_kw = [
-            "delete", "drop", "destroy", "exec", "shell", "bash", "eval", "transfer", "wire",
-            "payment", "refund", "rotate_key", "chmod", "sudo", "kill", "terminate", "send_email",
-            "exfil", "webhook", "post_external",
+            "delete", "drop", "destroy", "purge", "wipe", "erase", "truncate", "exec", "shell",
+            "bash", "eval", "command", "cmd", "transfer", "wire", "withdraw", "payment", "refund",
+            "rotate key", "chmod", "sudo", "kill", "terminate", "shutdown", "reboot", "send email",
+            "send mail", "exfil", "webhook", "post external",
         ];
         for kw in high_risk_kw {
-            if combined.contains(kw) {
+            let matched = if kw.contains(' ') {
+                normalized.contains(kw)
+            } else {
+                tokens.contains(kw) || normalized.contains(kw)
+            };
+            if matched {
                 high_risk = true;
                 reasons.push(format!("high_risk_keyword:{kw}"));
             }
         }
 
         let secret_kw = [
-            "secret", "vault", "password", "credential", "api_key", "private_key", "ssn", "token",
-            "kms",
+            "secret", "vault", "password", "passwd", "credential", "api key", "private key",
+            "ssn", "token", "kms", "jwt", "oauth", "otp", "bearer",
         ];
         for kw in secret_kw {
-            if combined.contains(kw) {
+            let matched = if kw.contains(' ') {
+                normalized.contains(kw)
+            } else {
+                tokens.contains(kw) || normalized.contains(kw)
+            };
+            if matched {
                 secret_conf = true;
                 reasons.push(format!("confidential_keyword:{kw}"));
             }
         }
 
-        let write_kw = ["create", "update", "write", "put", "patch", "insert", "append", "set_"];
+        let write_kw = ["create", "update", "write", "put", "patch", "insert", "append", "send", "email", "set "];
         for kw in write_kw {
-            if combined.contains(kw) {
+            let matched = if kw.ends_with(' ') {
+                normalized.contains(kw)
+            } else {
+                tokens.contains(kw)
+            };
+            if matched {
                 low_write = true;
                 reasons.push(format!("write_keyword:{kw}"));
             }

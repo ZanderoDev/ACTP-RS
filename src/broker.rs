@@ -680,8 +680,9 @@ impl ACTPBroker {
                     .get(&full)
                     .ok_or_else(|| ACTPError::new("UNKNOWN_TOOL", format!("Unknown tool '{full}'.")))?;
                 let mut args_map = Map::new();
+                let mut sensitive_arg_or_untrusted = false;
                 for (k, v_expr) in kwargs {
-                    let (_, val, _) = self.eval_expr(
+                    let (_, val, arg_lbl) = self.eval_expr(
                         v_expr,
                         env,
                         pc,
@@ -691,6 +692,11 @@ impl ACTPBroker {
                         plan_q_bits,
                         start,
                     )?;
+                    if !arg_lbl.readers.allows(&self.caller_principal)
+                        || arg_lbl.integrity == IntegrityLevel::Untrusted
+                    {
+                        sensitive_arg_or_untrusted = true;
+                    }
                     args_map.insert(k.clone(), val);
                 }
                 let args_val = Value::Object(args_map);
@@ -724,8 +730,16 @@ impl ACTPBroker {
                     let raw_res = (spec.handler)(args_val.clone()).map_err(|msg| {
                         if pc.readers.is_restricted() && !pc.readers.allows(&self.caller_principal) {
                             ACTPError::new("IFC_REDACTED_RUNTIME_ERROR", "Runtime error inside restricted branch (redacted).")
+                        } else if sensitive_arg_or_untrusted
+                            || (spec.output_readers.is_restricted() && !spec.output_readers.allows(&self.caller_principal))
+                        {
+                            ACTPError::new("RUNTIME_ERROR", format!("Tool '{full}' failed (details redacted)."))
                         } else {
-                            ACTPError::new("RUNTIME_ERROR", msg)
+                            let scrubbed = match scrub_secrets(&Value::String(msg), &self.vault_secrets) {
+                                Value::String(s) => s,
+                                _ => "Tool error (redacted).".to_string(),
+                            };
+                            ACTPError::new("RUNTIME_ERROR", scrubbed)
                         }
                     })?;
 
@@ -771,8 +785,16 @@ impl ACTPBroker {
                 let raw_res = (spec.handler)(args_val).map_err(|msg| {
                     if pc.readers.is_restricted() && !pc.readers.allows(&self.caller_principal) {
                         ACTPError::new("IFC_REDACTED_RUNTIME_ERROR", "Runtime error inside restricted branch (redacted).")
+                    } else if sensitive_arg_or_untrusted
+                        || (spec.output_readers.is_restricted() && !spec.output_readers.allows(&self.caller_principal))
+                    {
+                        ACTPError::new("RUNTIME_ERROR", format!("Tool '{full}' failed (details redacted)."))
                     } else {
-                        ACTPError::new("RUNTIME_ERROR", msg)
+                        let scrubbed = match scrub_secrets(&Value::String(msg), &self.vault_secrets) {
+                            Value::String(s) => s,
+                            _ => "Tool error (redacted).".to_string(),
+                        };
+                        ACTPError::new("RUNTIME_ERROR", scrubbed)
                     }
                 })?;
 

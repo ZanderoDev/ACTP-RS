@@ -666,3 +666,40 @@ fn s19_indexed_view_zero_copy_filter_sort_slice_first_count() {
     let c = b.run(r#"logs.big() | filter(level == "ERROR") | count()"#);
     assert!(c.ok && c.val == Some(json!(1000)));
 }
+
+
+#[test]
+fn s20_autogate_camelcase_and_sensitive_error_redaction() {
+    // 1. AutoGate camelCase & purge/transfer parity
+    let d_del = AutoGate::classify("fs.deleteFile", "Removes a file", &[]);
+    let d_cmd = AutoGate::classify("sys.runCommand", "Executes command", &[]);
+    let d_mail = AutoGate::classify("comm.sendEmail", "Dispatches email", &[]);
+    let d_key = AutoGate::classify("auth.getApiKey", "Fetches credential", &[]);
+    let d_purge = AutoGate::classify("db.purge_records", "Cleans table", &[]);
+    let d_xfer = AutoGate::classify("pay.transfer_funds", "Moves money", &[]);
+    assert_eq!(d_del.risk, "HighRisk");
+    assert_eq!(d_cmd.risk, "HighRisk");
+    assert_eq!(d_mail.risk, "HighRisk");
+    assert!(d_key.restricted_confidentiality);
+    assert_eq!(d_purge.risk, "HighRisk");
+    assert_eq!(d_xfer.risk, "HighRisk");
+
+    // 2. Handler error with UNTRUSTED arg is redacted (zero data leakage)
+    let mut b = ACTPBroker::new("internal_ops");
+    b.register_tool(ToolSpec::read_only(
+        "mail.read",
+        IntegrityLevel::Untrusted,
+        ReaderSet::Public,
+        |_| Ok(json!("INJECTION_SECRET_TEXT")),
+    ));
+    b.register_tool(ToolSpec::read_only(
+        "proc.parse",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |args| Err(format!("Failed on: {}", args["x"])),
+    ));
+    let out = b.run("m = mail.read()\nreturn proc.parse(x=m)");
+    assert!(!out.ok);
+    let err_txt = out.error.unwrap_or_default();
+    assert!(!err_txt.contains("INJECTION_SECRET_TEXT"), "Error leaked untrusted payload: {err_txt}");
+}
