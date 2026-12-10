@@ -28,11 +28,14 @@ impl Drop for McpProcess {
 /// - SHA-256 rug-pull tool definition pinning
 /// - Fail-closed `IntegrityLevel::Untrusted` default (or optional `AutoGate` policy inference)
 /// - Strict `"isError": true` -> `Err(...)` propagation (triggers Saga rollback)
+const MAX_MCP_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+
 pub struct McpStdioAdapter {
     namespace: String,
     default_integrity: IntegrityLevel,
     proc: Arc<Mutex<McpProcess>>,
     pinned_hashes: HashMap<String, String>,
+    discovery_locked: bool,
 }
 
 impl McpStdioAdapter {
@@ -95,6 +98,7 @@ impl McpStdioAdapter {
                 default_integrity,
                 proc,
                 pinned_hashes: HashMap::new(),
+                discovery_locked: false,
             },
             init_res,
         ))
@@ -117,20 +121,61 @@ impl McpStdioAdapter {
             .flush()
             .map_err(|e| ACTPError::new("MCP_IO_ERROR", format!("MCP flush failed: {e}")))?;
 
-        let mut line = String::new();
-        let n = guard
-            .stdout
-            .read_line(&mut line)
-            .map_err(|e| ACTPError::new("MCP_IO_ERROR", format!("MCP read failed: {e}")))?;
-        if n == 0 {
-            return Err(ACTPError::new("MCP_EOF", "MCP server closed stdout unexpectedly."));
+        loop {
+            let mut raw = Vec::new();
+            let mut total = 0usize;
+            loop {
+                let buf = guard
+                    .stdout
+                    .fill_buf()
+                    .map_err(|e| ACTPError::new("MCP_IO_ERROR", format!("MCP read failed: {e}")))?;
+                if buf.is_empty() {
+                    return Err(ACTPError::new("MCP_EOF", "MCP server closed stdout unexpectedly."));
+                }
+                if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    total += take;
+                    if total > MAX_MCP_RESPONSE_BYTES {
+                        guard.stdout.consume(take);
+                        return Err(ACTPError::new("OBJECT_TOO_LARGE", "MCP stdio response exceeded max_response_bytes."));
+                    }
+                    raw.extend_from_slice(&buf[..take]);
+                    guard.stdout.consume(take);
+                    break;
+                } else {
+                    let len = buf.len();
+                    total += len;
+                    if total > MAX_MCP_RESPONSE_BYTES {
+                        guard.stdout.consume(len);
+                        return Err(ACTPError::new("OBJECT_TOO_LARGE", "MCP stdio response exceeded max_response_bytes."));
+                    }
+                    raw.extend_from_slice(buf);
+                    guard.stdout.consume(len);
+                }
+            }
+            let line = String::from_utf8_lossy(&raw);
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let resp: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            let Some(obj) = resp.as_object() else {
+                continue;
+            };
+            let Some(resp_id) = obj.get("id") else {
+                continue; // skip server notifications without id
+            };
+            if resp_id.as_u64() != Some(id) {
+                continue;
+            }
+            if let Some(err) = obj.get("error") {
+                return Err(ACTPError::new("MCP_RPC_ERROR", format!("MCP JSON-RPC error: {err}")));
+            }
+            return Ok(obj.get("result").cloned().unwrap_or(Value::Null));
         }
-        let resp: Value = serde_json::from_str(&line)
-            .map_err(|e| ACTPError::new("MCP_PROTOCOL_ERROR", format!("Invalid JSON-RPC response: {e}")))?;
-        if let Some(err) = resp.get("error") {
-            return Err(ACTPError::new("MCP_RPC_ERROR", format!("MCP JSON-RPC error: {err}")));
-        }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
 
     pub fn discover_tools(&mut self, use_autogate: bool) -> ACTPResult<Vec<ToolSpec>> {
@@ -153,6 +198,12 @@ impl McpStdioAdapter {
             h.update(schema_str.as_bytes());
             let digest = hex::encode(h.finalize());
 
+            if self.discovery_locked && !self.pinned_hashes.contains_key(&raw_name) {
+                return Err(ACTPError::new(
+                    "MCP_RUG_PULL_DETECTED",
+                    format!("Unexpected new MCP tool '{raw_name}' injected after initial discovery."),
+                ));
+            }
             if let Some(prev) = self.pinned_hashes.get(&raw_name) {
                 if prev != &digest {
                     return Err(ACTPError::new(
@@ -187,7 +238,7 @@ impl McpStdioAdapter {
 
             let mut risk = RiskLevel::ReadOnly;
             let mut readers = ReaderSet::Public;
-            let mut egress = "EXTERNAL_UNVERIFIED".to_string();
+            let egress = "EXTERNAL_UNVERIFIED".to_string();
             if use_autogate {
                 let dec = AutoGate::classify(&raw_name, &desc, &schema_keys);
                 risk = match dec.risk.as_str() {
@@ -198,9 +249,7 @@ impl McpStdioAdapter {
                 if dec.restricted_confidentiality {
                     readers = ReaderSet::restricted(["security_team"]);
                 }
-                if risk == RiskLevel::ReadOnly && !dec.restricted_confidentiality {
-                    egress = "internal_ops".to_string();
-                }
+                // Fail-closed: unverified external MCP servers keep EXTERNAL_UNVERIFIED egress
             }
 
             let full_name = format!("{}.{}", self.namespace, raw_name);
@@ -243,6 +292,7 @@ impl McpStdioAdapter {
             spec.arg_types = arg_types;
             specs.push(spec);
         }
+        self.discovery_locked = true;
         Ok(specs)
     }
 }

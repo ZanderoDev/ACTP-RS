@@ -464,16 +464,28 @@ impl ACTPBroker {
 
     fn preflight_plan(&self, plan: &Plan, p_hash: &str, tokens: &[ApprovalToken]) -> ACTPResult<()> {
         let mut env_labels: HashMap<String, IFCLabel> = HashMap::new();
+        let mut pending_nonces: Vec<String> = Vec::new();
         let pc = IFCLabel::trusted_public();
         for stmt in &plan.steps {
             match stmt {
                 Stmt::Assign { name, expr } => {
-                    let lbl = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens)?;
+                    let lbl = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens, &mut pending_nonces)?;
                     env_labels.insert(name.clone(), lbl);
                 }
                 Stmt::Return(expr) => {
-                    let _ = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens)?;
+                    let _ = self.preflight_expr(expr, &env_labels, &pc, p_hash, tokens, &mut pending_nonces)?;
                 }
+            }
+        }
+        if !pending_nonces.is_empty() {
+            let mut used = self.used_nonces.lock().unwrap();
+            for n in &pending_nonces {
+                if used.contains(n) {
+                    return Err(ACTPError::preflight("APPROVAL_REQUIRED", "Approval token nonce already consumed."));
+                }
+            }
+            for n in pending_nonces {
+                used.insert(n);
             }
         }
         Ok(())
@@ -486,6 +498,7 @@ impl ACTPBroker {
         pc: &IFCLabel,
         p_hash: &str,
         tokens: &[ApprovalToken],
+        pending_nonces: &mut Vec<String>,
     ) -> ACTPResult<IFCLabel> {
         match expr {
             Expr::Literal(_) => Ok(pc.clone()),
@@ -501,7 +514,7 @@ impl ACTPBroker {
                     .ok_or_else(|| ACTPError::preflight("UNKNOWN_TOOL", format!("Unknown tool '{full}'.")))?;
                 let mut combined = pc.clone();
                 for (_, v_expr) in kwargs {
-                    let vl = self.preflight_expr(v_expr, env, pc, p_hash, tokens)?;
+                    let vl = self.preflight_expr(v_expr, env, pc, p_hash, tokens, pending_nonces)?;
                     combined = combined.join(&vl);
                 }
                 // 3-Tier Biba Integrity (preserving desktop allow_untrusted_low_write policy):
@@ -531,15 +544,16 @@ impl ACTPBroker {
                         ),
                     ));
                 }
-                // HighRisk tools require valid single-use cryptographic ApprovalToken
+                // HighRisk tools require valid single-use cryptographic ApprovalToken (committed only if full preflight succeeds)
                 if spec.risk == RiskLevel::HighRisk {
-                    let mut used = self.used_nonces.lock().unwrap();
+                    let used = self.used_nonces.lock().unwrap();
                     let found = tokens.iter().find(|t| {
                         !used.contains(&t.nonce)
+                            && !pending_nonces.contains(&t.nonce)
                             && t.verify(&self.session_secret, &self.session_id, &full, p_hash)
                     });
                     if let Some(tok) = found {
-                        used.insert(tok.nonce.clone());
+                        pending_nonces.push(tok.nonce.clone());
                     } else {
                         return Err(ACTPError::preflight(
                             "APPROVAL_REQUIRED",
@@ -551,10 +565,10 @@ impl ACTPBroker {
                     integrity: spec.output_integrity,
                     readers: spec.output_readers.clone(),
                 };
-                Ok(out_lbl.join(pc))
+                Ok(out_lbl.join(&combined))
             }
             Expr::Pipe { input, op } => {
-                let mut lbl = self.preflight_expr(input, env, pc, p_hash, tokens)?;
+                let mut lbl = self.preflight_expr(input, env, pc, p_hash, tokens, pending_nonces)?;
                 if let PipeOp::Join { right_var, .. } = op {
                     let rlbl = env.get(right_var).ok_or_else(|| {
                         ACTPError::preflight("UNDEFINED_VAR", format!("Undefined join variable '{right_var}'."))
@@ -568,10 +582,10 @@ impl ACTPBroker {
                 then_expr,
                 else_expr,
             } => {
-                let cond_lbl = self.preflight_expr(cond, env, pc, p_hash, tokens)?;
+                let cond_lbl = self.preflight_expr(cond, env, pc, p_hash, tokens, pending_nonces)?;
                 let branch_pc = pc.join(&cond_lbl);
-                let l_then = self.preflight_expr(then_expr, env, &branch_pc, p_hash, tokens)?;
-                let l_else = self.preflight_expr(else_expr, env, &branch_pc, p_hash, tokens)?;
+                let l_then = self.preflight_expr(then_expr, env, &branch_pc, p_hash, tokens, pending_nonces)?;
+                let l_else = self.preflight_expr(else_expr, env, &branch_pc, p_hash, tokens, pending_nonces)?;
                 Ok(l_then.join(&l_else))
             }
             Expr::Converge {
@@ -580,7 +594,7 @@ impl ACTPBroker {
                 tool_name,
                 ..
             } => {
-                let init_lbl = self.preflight_expr(init, env, pc, p_hash, tokens)?;
+                let init_lbl = self.preflight_expr(init, env, pc, p_hash, tokens, pending_nonces)?;
                 let full = format!("{tool_ns}.{tool_name}");
                 let spec = self
                     .tools
@@ -603,16 +617,31 @@ impl ACTPBroker {
                     RiskLevel::ReadOnly => false,
                 };
                 if biba_blocked_conv {
-
                     return Err(ACTPError::preflight(
                         "IFC_INTEGRITY_BLOCK",
                         format!("Untrusted converge() cannot invoke write tool '{full}'."),
                     ));
                 }
+                if spec.risk == RiskLevel::HighRisk {
+                    let used = self.used_nonces.lock().unwrap();
+                    let found = tokens.iter().find(|t| {
+                        !used.contains(&t.nonce)
+                            && !pending_nonces.contains(&t.nonce)
+                            && t.verify(&self.session_secret, &self.session_id, &full, p_hash)
+                    });
+                    if let Some(tok) = found {
+                        pending_nonces.push(tok.nonce.clone());
+                    } else {
+                        return Err(ACTPError::preflight(
+                            "APPROVAL_REQUIRED",
+                            format!("High-risk converge tool '{full}' requires a valid, unused approval token."),
+                        ));
+                    }
+                }
                 Ok(loop_pc)
             }
             Expr::QExtract { target, schema } => {
-                let tlbl = self.preflight_expr(target, env, pc, p_hash, tokens)?;
+                let tlbl = self.preflight_expr(target, env, pc, p_hash, tokens, pending_nonces)?;
                 // Check entropy budget statically
                 let bits = compute_schema_entropy_bits(schema)?;
                 if bits > self.max_q_entropy_per_call {
@@ -634,11 +663,11 @@ impl ACTPBroker {
             Expr::Template { kwargs, .. } => {
                 let mut combined = pc.clone();
                 for (_, v) in kwargs {
-                    combined = combined.join(&self.preflight_expr(v, env, pc, p_hash, tokens)?);
+                    combined = combined.join(&self.preflight_expr(v, env, pc, p_hash, tokens, pending_nonces)?);
                 }
                 Ok(combined)
             }
-            Expr::GetField { target, .. } => self.preflight_expr(target, env, pc, p_hash, tokens),
+            Expr::GetField { target, .. } => self.preflight_expr(target, env, pc, p_hash, tokens, pending_nonces),
         }
     }
 
@@ -680,6 +709,7 @@ impl ACTPBroker {
                     .get(&full)
                     .ok_or_else(|| ACTPError::new("UNKNOWN_TOOL", format!("Unknown tool '{full}'.")))?;
                 let mut args_map = Map::new();
+                let mut combined_arg_lbl = pc.clone();
                 let mut sensitive_arg_or_untrusted = false;
                 for (k, v_expr) in kwargs {
                     let (_, val, arg_lbl) = self.eval_expr(
@@ -692,6 +722,7 @@ impl ACTPBroker {
                         plan_q_bits,
                         start,
                     )?;
+                    combined_arg_lbl = combined_arg_lbl.join(&arg_lbl);
                     if !arg_lbl.readers.allows(&self.caller_principal)
                         || arg_lbl.integrity == IntegrityLevel::Untrusted
                     {
@@ -751,7 +782,7 @@ impl ACTPBroker {
                         integrity: spec.output_integrity,
                         readers: spec.output_readers.clone(),
                     }
-                    .join(pc);
+                    .join(&combined_arg_lbl);
 
                     // If CAS put fails (e.g. OBJECT_TOO_LARGE), saga_log already recorded compensation!
                     let cap = self.heap.lock().unwrap().put(raw_res.clone(), out_lbl.clone(), false)?;
@@ -802,7 +833,7 @@ impl ACTPBroker {
                     integrity: spec.output_integrity,
                     readers: spec.output_readers.clone(),
                 }
-                .join(pc);
+                .join(&combined_arg_lbl);
                 let cap = self.heap.lock().unwrap().put(raw_res.clone(), out_lbl.clone(), false)?;
                 Ok((cap, raw_res, out_lbl))
             }
@@ -1409,7 +1440,7 @@ fn compute_schema_entropy_bits(schema: &Value) -> ACTPResult<f64> {
                     let max = spec.get("maximum").and_then(Value::as_i64);
                     match (min, max) {
                         (Some(lo), Some(hi)) if hi >= lo => {
-                            let span = (hi - lo + 1) as f64;
+                            let span = (hi as i128 - lo as i128 + 1) as f64;
                             total_bits += span.log2().max(1.0);
                         }
                         _ => {

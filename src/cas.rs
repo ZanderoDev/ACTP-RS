@@ -304,10 +304,12 @@ impl CASHeap {
                 hasher.update(b"|");
                 hasher.update(label_json.as_bytes());
                 let actual_digest = hex::encode(hasher.finalize());
-                if !constant_time_eq(actual_digest.as_bytes(), stored_digest.as_bytes()) {
+                if !constant_time_eq(actual_digest.as_bytes(), stored_digest.as_bytes())
+                    || !constant_time_eq(&actual_digest.as_bytes()[..32], cid.as_bytes())
+                {
                     return Err(ACTPError::new(
                         "STORAGE_TAMPER_DETECTED",
-                        "SQLite CAS payload SHA-256 verification failed (tampered data).",
+                        "SQLite CAS payload SHA-256 / CID verification failed (tampered data).",
                     ));
                 }
                 let val: Value = serde_json::from_str(&payload_json)

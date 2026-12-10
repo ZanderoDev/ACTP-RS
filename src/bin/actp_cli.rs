@@ -92,7 +92,11 @@ fn main() {
                     continue;
                 }
             };
-            let plan = req.get("plan").and_then(Value::as_str).unwrap_or("");
+            let Some(plan) = req.as_object().and_then(|m| m.get("plan")).and_then(Value::as_str) else {
+                let _ = writeln!(stdout, "{}", json!({"ok": false, "code": "INVALID_REQUEST", "error": "Expected JSON object with string 'plan' field."}));
+                let _ = stdout.flush();
+                continue;
+            };
             let out = broker.run(plan);
             let _ = writeln!(stdout, "{}", serde_json::to_string(&out).unwrap());
             let _ = stdout.flush();

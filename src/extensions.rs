@@ -270,8 +270,8 @@ impl AutoGate {
         let high_risk_kw = [
             "delete", "drop", "destroy", "purge", "wipe", "erase", "truncate", "exec", "shell",
             "bash", "eval", "command", "cmd", "transfer", "wire", "withdraw", "payment", "refund",
-            "rotate key", "chmod", "sudo", "kill", "terminate", "shutdown", "reboot", "send email",
-            "send mail", "exfil", "webhook", "post external",
+            "rotate key", "chmod", "chown", "sudo", "kill", "terminate", "shutdown", "reboot",
+            "send email", "send mail", "exfil", "webhook", "post external", "grant", "revoke",
         ];
         for kw in high_risk_kw {
             let matched = if kw.contains(' ') {
@@ -301,17 +301,20 @@ impl AutoGate {
             }
         }
 
-        let write_kw = ["create", "update", "write", "put", "patch", "insert", "append", "send", "email", "set "];
+        let write_kw = [
+            "create", "update", "modify", "write", "put", "patch", "insert", "append",
+            "send", "email", "set", "add", "save", "edit", "rename", "move", "upsert", "mutate",
+        ];
         for kw in write_kw {
-            let matched = if kw.ends_with(' ') {
-                normalized.contains(kw)
-            } else {
-                tokens.contains(kw)
-            };
-            if matched {
+            if tokens.contains(kw) {
                 low_write = true;
                 reasons.push(format!("write_keyword:{kw}"));
             }
+        }
+        let priv_kw = ["role", "roles", "permission", "permissions", "admin", "privilege", "acl", "policy", "iam", "owner"];
+        if low_write && priv_kw.iter().any(|kw| tokens.contains(*kw)) {
+            high_risk = true;
+            reasons.push("privilege_mutation_escalation".to_string());
         }
 
         let risk = if high_risk {
