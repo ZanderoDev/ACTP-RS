@@ -1,6 +1,18 @@
+use actp_rs::gateway::{run_doctor, serve_http_loopback, GatewayRegistry, GatewayState, TokenManager};
 use actp_rs::{ACTPBroker, IntegrityLevel, ReaderSet, RiskLevel, ToolSpec};
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+fn default_home() -> PathBuf {
+    std::env::var("ACTP_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let h = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(h).join(".actp")
+        })
+}
 
 fn build_demo_broker(caller: &str) -> ACTPBroker {
     let mut broker = ACTPBroker::new(caller);
@@ -38,11 +50,83 @@ fn build_demo_broker(caller: &str) -> ACTPBroker {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
-        println!("actp-cli — Pure Rust ACTP-IR Broker CLI");
+        println!("actp-cli — Pure Rust ACTP Broker & Gateway vNext CLI");
         println!("Usage:");
         println!("  actp-cli --plan '<ACTP-IR plan>' [--caller <principal>]");
         println!("  echo '{{\"plan\":\"...\"}}' | actp-cli --stdio");
+        println!("  actp-cli serve [--host 127.0.0.1] [--port 1400]");
+        println!("  actp-cli tokens create <harness> <principal> | list | revoke <id>");
+        println!("  actp-cli approvals list | approve <id> | reject <id>");
+        println!("  actp-cli doctor");
         return;
+    }
+
+    let home = default_home();
+
+    if args.len() >= 2 {
+        match args[1].as_str() {
+            "doctor" => {
+                println!("{}", serde_json::to_string_pretty(&run_doctor(&home)).unwrap());
+                return;
+            }
+            "serve" => {
+                let mut host = "127.0.0.1".to_string();
+                let mut port: u16 = 1400;
+                let mut i = 2;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--host" if i + 1 < args.len() => {
+                            host = args[i + 1].clone();
+                            i += 2;
+                        }
+                        "--port" if i + 1 < args.len() => {
+                            port = args[i + 1].parse().unwrap_or(1400);
+                            i += 2;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                let state = Arc::new(Mutex::new(GatewayState::open(&home).expect("open gateway state")));
+                serve_http_loopback(state, &host, port).expect("serve loopback");
+                return;
+            }
+            "tokens" => {
+                let mut tm = TokenManager::load_or_init(&home).expect("load tokens");
+                match args.get(2).map(String::as_str) {
+                    Some("create") if args.len() >= 5 => {
+                        let (tid, raw) = tm.create_token(&args[3], &args[4], vec![]).expect("create token");
+                        println!("{}", serde_json::to_string_pretty(&json!({"token_id": tid, "bearer_token": raw})).unwrap());
+                    }
+                    Some("list") => {
+                        println!("{}", serde_json::to_string_pretty(&json!({"tokens": tm.list_tokens()})).unwrap());
+                    }
+                    Some("revoke") if args.len() >= 4 => {
+                        let ok = tm.revoke_token(&args[3]).expect("revoke");
+                        println!("{}", serde_json::to_string_pretty(&json!({"ok": ok})).unwrap());
+                    }
+                    _ => eprintln!("Usage: actp-cli tokens create <harness> <principal> | list | revoke <id>"),
+                }
+                return;
+            }
+            "approvals" => {
+                let reg = GatewayRegistry::open(&home).expect("open registry");
+                println!("{}", serde_json::to_string_pretty(&json!({"approvals": reg.list_approvals()})).unwrap());
+                return;
+            }
+            "approve" if args.len() >= 3 => {
+                let reg = GatewayRegistry::open(&home).expect("open registry");
+                let ok = reg.approve(&args[2]).expect("approve");
+                println!("{}", serde_json::to_string_pretty(&json!({"ok": ok, "approval_id": args[2]})).unwrap());
+                return;
+            }
+            "reject" if args.len() >= 3 => {
+                let reg = GatewayRegistry::open(&home).expect("open registry");
+                let ok = reg.reject(&args[2]).expect("reject");
+                println!("{}", serde_json::to_string_pretty(&json!({"ok": ok, "approval_id": args[2]})).unwrap());
+                return;
+            }
+            _ => {}
+        }
     }
 
     let mut caller = "internal_ops".to_string();
