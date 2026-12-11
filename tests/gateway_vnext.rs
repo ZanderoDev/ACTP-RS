@@ -150,3 +150,24 @@ fn gw03_atomic_approval_retry_match_and_unknown_state() {
     assert_eq!(doc["ok"], true);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+
+#[test]
+fn test_live_token_revoke_hot_reload() {
+    let dir = std::env::temp_dir().join(format!("actp_rs_revoke_hot_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut tm_daemon = actp_rs::gateway::TokenManager::load_or_init(&dir).expect("init daemon tm");
+    let (tid, raw) = tm_daemon
+        .create_token("hermes", "principal_a", vec!["mcp:native".to_string()])
+        .expect("create token");
+    let hdr = format!("Bearer {}", raw);
+    assert!(tm_daemon.authenticate_bearer(Some(&hdr)).is_some());
+
+    // Simulate separate CLI process revoking token while daemon stays running
+    let mut tm_cli = actp_rs::gateway::TokenManager::load_or_init(&dir).expect("init cli tm");
+    assert!(tm_cli.revoke_token(&tid).expect("revoke"));
+
+    // Running daemon TokenManager MUST reject immediately without restart
+    assert!(tm_daemon.authenticate_bearer(Some(&hdr)).is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

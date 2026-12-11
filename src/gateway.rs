@@ -3,6 +3,8 @@
 //! Persistent SQLite Registry, Revision Delta Discovery, and Atomic Approval Queue.
 
 use crate::{ACTPBroker, IntegrityLevel, ReaderSet, RiskLevel, ToolSpec};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use hmac::{Hmac, Mac};
 use rand::RngCore;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -282,12 +284,90 @@ fn ct_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-pub struct TokenManager {
-    pub token_path: PathBuf,
+type FileSig = (u64, u128, u64);
+
+struct TokenCache {
+    sig: Option<FileSig>,
     records: BTreeMap<String, TokenRecord>,
 }
 
+pub struct TokenManager {
+    pub token_path: PathBuf,
+    cache: Mutex<TokenCache>,
+}
+
 impl TokenManager {
+    fn stat_sig(path: &Path) -> Option<FileSig> {
+        let meta = fs::metadata(path).ok()?;
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let ino = meta.ino();
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        Some((ino, mtime_ns, meta.len()))
+    }
+
+    fn read_store_from_disk(path: &Path) -> Result<(FileSig, BTreeMap<String, TokenRecord>), String> {
+        let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            let mode = meta.permissions().mode() & 0o777;
+            if (mode & 0o077) != 0 {
+                return Err(format!(
+                    "Refusing to load token store {:?}: insecure mode {:o} (expected 600)",
+                    path, mode
+                ));
+            }
+        }
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        #[cfg(unix)]
+        let ino = meta.ino();
+        #[cfg(not(unix))]
+        let ino = 0u64;
+        let sig = (ino, mtime_ns, meta.len());
+        let text = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let store: TokenStoreFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        Ok((sig, store.tokens))
+    }
+
+    fn reload_if_changed_locked(&self, guard: &mut TokenCache, fail_closed: bool) -> Result<(), String> {
+        let cur_sig = Self::stat_sig(&self.token_path);
+        if cur_sig.is_none() {
+            guard.records.clear();
+            guard.sig = None;
+            return Ok(());
+        }
+        if cur_sig == guard.sig {
+            return Ok(());
+        }
+        match Self::read_store_from_disk(&self.token_path) {
+            Ok((sig, tokens)) => {
+                guard.records = tokens;
+                guard.sig = Some(sig);
+                Ok(())
+            }
+            Err(e) => {
+                if fail_closed {
+                    guard.records.clear();
+                    guard.sig = None;
+                    Ok(())
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
     pub fn load_or_init(home_dir: &Path) -> Result<Self, String> {
         ensure_secure_dir(home_dir).map_err(|e| e.to_string())?;
         let token_path = home_dir.join("tokens.json");
@@ -298,40 +378,34 @@ impl TokenManager {
             };
             let bytes = serde_json::to_vec_pretty(&store).map_err(|e| e.to_string())?;
             atomic_write_secret(&token_path, &bytes).map_err(|e| e.to_string())?;
+            let sig = Self::stat_sig(&token_path);
             return Ok(Self {
                 token_path,
-                records: BTreeMap::new(),
+                cache: Mutex::new(TokenCache {
+                    sig,
+                    records: BTreeMap::new(),
+                }),
             });
         }
-        #[cfg(unix)]
-        {
-            let mode = fs::metadata(&token_path)
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .mode()
-                & 0o777;
-            if (mode & 0o077) != 0 {
-                return Err(format!(
-                    "Refusing to load token store {:?}: insecure mode {:o} (expected 600)",
-                    token_path, mode
-                ));
-            }
-        }
-        let text = fs::read_to_string(&token_path).map_err(|e| e.to_string())?;
-        let store: TokenStoreFile = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+        let (sig, tokens) = Self::read_store_from_disk(&token_path)?;
         Ok(Self {
             token_path,
-            records: store.tokens,
+            cache: Mutex::new(TokenCache {
+                sig: Some(sig),
+                records: tokens,
+            }),
         })
     }
 
-    fn save(&self) -> Result<(), String> {
+    fn save_locked(&self, guard: &mut TokenCache) -> Result<(), String> {
         let store = TokenStoreFile {
             version: 1,
-            tokens: self.records.clone(),
+            tokens: guard.records.clone(),
         };
         let bytes = serde_json::to_vec_pretty(&store).map_err(|e| e.to_string())?;
-        atomic_write_secret(&self.token_path, &bytes).map_err(|e| e.to_string())
+        atomic_write_secret(&self.token_path, &bytes).map_err(|e| e.to_string())?;
+        guard.sig = Self::stat_sig(&self.token_path);
+        Ok(())
     }
 
     pub fn create_token(
@@ -343,6 +417,8 @@ impl TokenManager {
         if harness_name.trim().is_empty() || principal_id.trim().is_empty() {
             return Err("harness_name and principal_id must be non-empty".to_string());
         }
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_if_changed_locked(&mut guard, false)?;
         let token_id = format!("tok_{}", rand_hex(6));
         let raw_token = format!("actp_gw_{}", rand_hex(24));
         let rec = TokenRecord {
@@ -358,15 +434,17 @@ impl TokenManager {
             created_at: now_secs(),
             revoked: false,
         };
-        self.records.insert(token_id.clone(), rec);
-        self.save()?;
+        guard.records.insert(token_id.clone(), rec);
+        self.save_locked(&mut guard)?;
         Ok((token_id, raw_token))
     }
 
     pub fn revoke_token(&mut self, token_id: &str) -> Result<bool, String> {
-        if let Some(rec) = self.records.get_mut(token_id) {
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        self.reload_if_changed_locked(&mut guard, false)?;
+        if let Some(rec) = guard.records.get_mut(token_id) {
             rec.revoked = true;
-            self.save()?;
+            self.save_locked(&mut guard)?;
             Ok(true)
         } else {
             Ok(false)
@@ -374,7 +452,10 @@ impl TokenManager {
     }
 
     pub fn list_tokens(&self) -> Vec<Value> {
-        self.records
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.reload_if_changed_locked(&mut guard, true);
+        guard
+            .records
             .values()
             .map(|r| {
                 json!({
@@ -396,8 +477,10 @@ impl TokenManager {
             return None;
         }
         let cand_hash = sha256_hex(raw.trim());
+        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = self.reload_if_changed_locked(&mut guard, true);
         let mut matched: Option<&TokenRecord> = None;
-        for rec in self.records.values() {
+        for rec in guard.records.values() {
             if ct_eq(&cand_hash, &rec.token_hash) {
                 matched = Some(rec);
             }
