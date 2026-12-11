@@ -1,4 +1,4 @@
-//! ACTP-RS Gateway vNext — Dual-Era MCP Server (2026-07-28 + Legacy),
+//! ACTP-RS Gateway vNext - Dual-Era MCP Server (2026-07-28 + Legacy),
 //! RFC 5869 HKDF-SHA256 KeyRing, Per-Harness Bearer Auth, Host/Origin Guards,
 //! Persistent SQLite Registry, Revision Delta Discovery, and Atomic Approval Queue.
 

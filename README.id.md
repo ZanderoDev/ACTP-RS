@@ -1,4 +1,4 @@
-# ACTP-rs — Implementasi Inti Broker ACTP 100% Rust Murni
+# ACTP-rs - Implementasi Inti Broker ACTP 100% Rust Murni
 
 *(English version: [README.md](README.md))*
 
@@ -6,7 +6,7 @@
 
 - **Penulis:** M. Ilham Mufid
 - **Lisensi:** Apache-2.0
-- **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama—pasang lewat `rustup`).
+- **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama-pasang lewat `rustup`).
 - **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **23 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
 
 
@@ -57,7 +57,7 @@ cargo run --release --bin actp-bench
 python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```
 
-## ACTP-RS Gateway vNext (`v0.2.0-alpha.1`)
+## ACTP-RS Gateway vNext (`v0.2.0-alpha.4`)
 
 `actp-cli` kini menyertakan **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) dalam Rust murni tanpa crate tambahan, dengan paritas HKDF-SHA256 byte-for-byte terhadap Python `ACTP`, Bearer auth per harness (`0600`), validasi Host/Origin, SQLite Registry, dan Approval Queue atomik:
 

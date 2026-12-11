@@ -1,4 +1,4 @@
-# ACTP-rs — Pure Rust Core Implementation of ACTP
+# ACTP-rs - Pure Rust Core Implementation of ACTP
 
 *(Bahasa Indonesia: [README.id.md](README.id.md))*
 
@@ -6,7 +6,7 @@
 
 - **Author:** M. Ilham Mufid
 - **License:** Apache-2.0
-- **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old—install via `rustup`).
+- **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old-install via `rustup`).
 - **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **37 conformance, gateway & adversarial tests** (versus 123 standalone probes in the Python reference).
 
 
@@ -48,7 +48,7 @@ Real API token usage and end-to-end latency measured live against the official `
 | **W2: 500-Row Log Triage (`ans = 36`)** | `2,146 tok` (2 turns, `22.76 s`) | **`153 tok`** (1 turn, `9.43 s`, broker `5.20 ms`) | **14.03× less tokens (-92.9%)**, **2.41× faster** |
 
 
-## ACTP-RS Gateway vNext (`v0.2.0-alpha.1`)
+## ACTP-RS Gateway vNext (`v0.2.0-alpha.4`)
 
 `actp-cli` now includes a pure-Rust, zero-extra-dependency **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) with byte-for-byte HKDF-SHA256 parity with Python `ACTP`, per-harness Bearer auth (`0600`), Host/Origin guards, SQLite Registry, and Atomic Approval Queue (`PENDING -> APPROVED -> EXECUTING -> CONSUMED / FAILED / UNKNOWN`):
 

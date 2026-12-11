@@ -50,7 +50,7 @@ fn build_demo_broker(caller: &str) -> ACTPBroker {
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
-        println!("actp-cli — Pure Rust ACTP Broker & Gateway vNext CLI");
+        println!("actp-cli - Pure Rust ACTP Broker & Gateway vNext CLI");
         println!("Usage:");
         println!("  actp-cli --plan '<ACTP-IR plan>' [--caller <principal>]");
         println!("  echo '{{\"plan\":\"...\"}}' | actp-cli --stdio");
