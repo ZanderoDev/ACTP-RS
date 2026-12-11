@@ -56,3 +56,16 @@ cargo run --release --bin actp-bench
 # Uji paritas output lintas-bahasa terhadap repo Python ACTP
 python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```
+
+## ACTP-RS Gateway vNext (`v0.2.0-alpha.1`)
+
+`actp-cli` kini menyertakan **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) dalam Rust murni tanpa crate tambahan, dengan paritas HKDF-SHA256 byte-for-byte terhadap Python `ACTP`, Bearer auth per harness (`0600`), validasi Host/Origin, SQLite Registry, dan Approval Queue atomik:
+
+```bash
+cargo run --release --bin actp-cli -- doctor
+cargo run --release --bin actp-cli -- tokens create hermes principal_hermes
+cargo run --release --bin actp-cli -- serve --host 127.0.0.1 --port 1400
+cargo run --release --bin actp-cli -- approvals list
+cargo run --release --bin actp-cli -- approve apr_1234567890ab
+```
+
