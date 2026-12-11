@@ -48,7 +48,7 @@ Real API token usage and end-to-end latency measured live against the official `
 | **W2: 500-Row Log Triage (`ans = 36`)** | `2,146 tok` (2 turns, `22.76 s`) | **`153 tok`** (1 turn, `9.43 s`, broker `5.20 ms`) | **14.03× less tokens (-92.9%)**, **2.41× faster** |
 
 
-## ACTP-RS Gateway vNext (`v0.2.0-alpha.8`)
+## ACTP-RS Gateway vNext (`v1.0.0`)
 
 `actp-cli` now includes a pure-Rust, zero-extra-dependency **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) with byte-for-byte HKDF-SHA256 parity with Python `ACTP`, per-harness Bearer auth (`0600`), Host/Origin guards, SQLite Registry, and Atomic Approval Queue (`PENDING -> APPROVED -> EXECUTING -> CONSUMED / FAILED / UNKNOWN`):
 
