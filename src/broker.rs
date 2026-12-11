@@ -214,6 +214,42 @@ impl ACTPBroker {
         }
     }
 
+    pub fn is_valid_tool_name(name: &str) -> bool {
+        let Some((ns, tool)) = name.split_once('.') else {
+            return false;
+        };
+        if tool.contains('.') {
+            return false;
+        }
+        let valid_ident = |s: &str| {
+            let mut chars = s.chars();
+            match chars.next() {
+                Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                    chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+                }
+                _ => false,
+            }
+        };
+        valid_ident(ns) && valid_ident(tool)
+    }
+
+    pub fn try_register_tool(&mut self, spec: ToolSpec, allow_overwrite: bool) -> Result<(), ACTPError> {
+        if !Self::is_valid_tool_name(&spec.name) {
+            return Err(ACTPError::new(
+                "INVALID_TOOL_NAME",
+                format!("Invalid tool name '{}': must match 'namespace.tool' using valid identifiers.", spec.name),
+            ));
+        }
+        if self.tools.contains_key(&spec.name) && !allow_overwrite {
+            return Err(ACTPError::new(
+                "TOOL_COLLISION",
+                format!("Tool '{}' is already registered. Pass allow_overwrite=true to replace it.", spec.name),
+            ));
+        }
+        self.tools.insert(spec.name.clone(), spec);
+        Ok(())
+    }
+
     pub fn register_tool(&mut self, spec: ToolSpec) {
         self.tools.insert(spec.name.clone(), spec);
     }
