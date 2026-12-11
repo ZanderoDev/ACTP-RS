@@ -418,17 +418,34 @@ impl TokenManager {
 pub fn validate_host_header(host: Option<&str>) -> bool {
     let Some(raw) = host else { return false };
     let h = raw.trim().to_ascii_lowercase();
-    if h.is_empty() {
+    if h.is_empty() || h.contains('@') || h.contains('/') || h.chars().any(|c| c.is_whitespace()) {
         return false;
     }
-    let hostname = if h.starts_with('[') {
-        match h.find(']') {
-            Some(end) => &h[..=end],
-            None => return false,
+    let (hostname, port_opt) = if h.starts_with('[') {
+        let Some(end) = h.find(']') else { return false };
+        let host_part = &h[..=end];
+        let rest = &h[end + 1..];
+        if rest.is_empty() {
+            (host_part, None)
+        } else if let Some(p) = rest.strip_prefix(':') {
+            (host_part, Some(p))
+        } else {
+            return false;
         }
+    } else if let Some((host_part, p)) = h.split_once(':') {
+        (host_part, Some(p))
     } else {
-        h.split(':').next().unwrap_or("")
+        (h.as_str(), None)
     };
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let Ok(port_num) = p.parse::<u16>() else { return false };
+        if port_num == 0 {
+            return false;
+        }
+    }
     matches!(hostname, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
@@ -438,7 +455,7 @@ pub fn validate_origin_header(origin: Option<&str>) -> bool {
     if o.is_empty() {
         return true;
     }
-    if o == "*" || o.eq_ignore_ascii_case("null") {
+    if o == "*" || o.eq_ignore_ascii_case("null") || o.contains('@') || o.contains('?') || o.contains('#') {
         return false;
     }
     let rest = if let Some(r) = o.strip_prefix("http://") {
@@ -448,7 +465,10 @@ pub fn validate_origin_header(origin: Option<&str>) -> bool {
     } else {
         return false;
     };
-    let host_port = rest.split('/').next().unwrap_or("");
+    let host_port = rest.strip_suffix('/').unwrap_or(rest);
+    if host_port.contains('/') {
+        return false;
+    }
     validate_host_header(Some(host_port))
 }
 
@@ -558,6 +578,9 @@ impl GatewayRegistry {
         policy_revision: &str,
         ttl_sec: f64,
     ) -> Result<String, String> {
+        if !ttl_sec.is_finite() || ttl_sec <= 0.0 {
+            return Err(format!("Invalid approval ttl_sec: {ttl_sec}"));
+        }
         let now = now_secs();
         let args_hash = sha256_hex(canonical_args_json);
         let approval_id = format!("apr_{}", rand_hex(6));
@@ -1007,6 +1030,8 @@ fn write_http_response(stream: &mut TcpStream, status: u16, body: Option<&Value>
 }
 
 fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<GatewayState>>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(15)));
     let Ok(cloned) = stream.try_clone() else { return };
     let mut reader = BufReader::new(cloned);
     let mut req_line = String::new();
@@ -1064,7 +1089,7 @@ fn handle_http_client(mut stream: TcpStream, state: Arc<Mutex<GatewayState>>) {
     }
 
     let mode = if path == "/mcp" { "native" } else { "compat" };
-    let guard = state.lock().unwrap();
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(principal) = guard.tokens.authenticate_bearer(headers.get("authorization").map(String::as_str)) else {
         write_http_response(
             &mut stream,
