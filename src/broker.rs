@@ -230,7 +230,7 @@ impl ACTPBroker {
                 _ => false,
             }
         };
-        valid_ident(ns) && valid_ident(tool)
+        !ns.eq_ignore_ascii_case("actp") && valid_ident(ns) && valid_ident(tool)
     }
 
     pub fn try_register_tool(&mut self, spec: ToolSpec, allow_overwrite: bool) -> Result<(), ACTPError> {
