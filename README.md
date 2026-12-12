@@ -1,5 +1,7 @@
 # ACTP-rs - Pure Rust Core Implementation of ACTP
 
+**Specification & Standards:** [IETF Internet-Draft (`draft-mufid-actp-01`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [ACTP Specification Portal](https://zanderodev.github.io/ACTP/) | Harness Guides: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
+
 *(Bahasa Indonesia: [README.id.md](README.id.md))*
 
 **ACTP-rs** is a **100% pure Rust core broker port** of **ACTP** (*Algebraic Capability Transport Protocol*), built as a high-throughput, memory-safe, zero-GIL companion to the Python stdlib reference repository (`ZanderoDev/ACTP`).
@@ -48,7 +50,7 @@ Real API token usage and end-to-end latency measured live against the official `
 | **W2: 500-Row Log Triage (`ans = 36`)** | `2,146 tok` (2 turns, `22.76 s`) | **`153 tok`** (1 turn, `9.43 s`, broker `5.20 ms`) | **14.03× less tokens (-92.9%)**, **2.41× faster** |
 
 
-## ACTP-RS Gateway vNext (`v1.0.0`)
+## ACTP-RS Gateway vNext (`v1.0.1`)
 
 `actp-cli` now includes a pure-Rust, zero-extra-dependency **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) with byte-for-byte HKDF-SHA256 parity with Python `ACTP`, per-harness Bearer auth (`0600`), Host/Origin guards, SQLite Registry, and Atomic Approval Queue (`PENDING -> APPROVED -> EXECUTING -> CONSUMED / FAILED / UNKNOWN`):
 

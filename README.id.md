@@ -1,5 +1,7 @@
 # ACTP-rs - Implementasi Inti Broker ACTP 100% Rust Murni
 
+**Spesifikasi & Standar:** [IETF Internet-Draft (`draft-mufid-actp-01`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [Portal Spesifikasi ACTP](https://zanderodev.github.io/ACTP/) | Panduan Harness: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
+
 *(English version: [README.md](README.md))*
 
 **ACTP-rs** adalah **port inti broker 100% Rust murni** dari **ACTP** (*Algebraic Capability Transport Protocol*), dibangun sebagai pendamping berkecepatan tinggi, aman memori, dan bebas GIL untuk repositori referensi Python stdlib (`ZanderoDev/ACTP`).
@@ -57,7 +59,7 @@ cargo run --release --bin actp-bench
 python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```
 
-## ACTP-RS Gateway vNext (`v1.0.0`)
+## ACTP-RS Gateway vNext (`v1.0.1`)
 
 `actp-cli` kini menyertakan **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) dalam Rust murni tanpa crate tambahan, dengan paritas HKDF-SHA256 byte-for-byte terhadap Python `ACTP`, Bearer auth per harness (`0600`), validasi Host/Origin, SQLite Registry, dan Approval Queue atomik:
 
