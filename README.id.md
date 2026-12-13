@@ -59,7 +59,7 @@ cargo run --release --bin actp-bench
 python3 scripts/parity_test.py --python-repo ../ACTP --rust-bin ./target/release/actp-cli
 ```
 
-## ACTP-RS Gateway vNext (`v1.0.1`)
+## ACTP-RS Gateway vNext (`v1.0.2`)
 
 `actp-cli` kini menyertakan **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) dalam Rust murni tanpa crate tambahan, dengan paritas HKDF-SHA256 byte-for-byte terhadap Python `ACTP`, Bearer auth per harness (`0600`), validasi Host/Origin, SQLite Registry, dan Approval Queue atomik:
 
