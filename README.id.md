@@ -12,7 +12,11 @@
 - **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker & primitif protokol `v1.1.0` (`draft-mufid-actp-02`)** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, Session Register Monotonik `$0..$255`, State-Budgeted Thompson NFA `<= 512` state / `<= 1.024` epsilon, `ValueGuard` deklaratif dengan proyeksi kolom tabel `$0.field`, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio, serta CLI/stdio runner). Baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **41 uji konformansi, keamanan, v1.1.0 & gateway** (`cargo test --release`, 0 warning) berdampingan dengan 155 probe adversarial mandiri di repo Python.
 
 
-## Video Ringkasan Arsitektur (60 Detik)
+## Cara kerja ACTP
+
+![ACTP menyaring log, menggunakan kembali hasil, dan memeriksa batas pembayaran](assets/actp-overview.gif)
+
+### Video ringkasan arsitektur
 
 Tonton ringkasan 60 detik arsitektur & benchmark ACTP-RS (Pure Rust Workspace, Native Broker, Linear-Time Regex, dan 20-Thread TOCTOU Safety):
 

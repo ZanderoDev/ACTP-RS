@@ -12,9 +12,9 @@
 - **Scope Note (Not a Full Port):** This repository ports the **core broker engine & `v1.1.0` (`draft-mufid-actp-02`) protocol primitives** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, Monotonic Session Registers `$0..$255`, State-Budgeted Thompson NFA `<= 512` states / `<= 1,024` epsilons, Declarative Linear `ValueGuard` with single-level `$0.field` column projection, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio server, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native Rust test suite has **41 conformance, security, v1.1.0 & gateway tests** (`cargo test --release`, 0 warnings) alongside 155 standalone adversarial probes in the Python reference.
 
 
-## Overview Video
+## How ACTP works
 
-<img width="600" height="338" alt="ACTP" src="https://github.com/user-attachments/assets/dad65daa-a351-4667-8f1a-d6840f81ddbf" />
+![ACTP filters logs, reuses a result and checks a payment limit](assets/actp-overview.gif)
 
 ## Verified Apples-to-Apples Benchmarks (`--release` vs. Python Stdlib)
 
