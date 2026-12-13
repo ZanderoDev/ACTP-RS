@@ -1,6 +1,6 @@
 # ACTP-rs - Implementasi Inti Broker ACTP 100% Rust Murni
 
-**Spesifikasi & Standar:** [IETF Internet-Draft (`draft-mufid-actp-01`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [Portal Spesifikasi ACTP](https://zanderodev.github.io/ACTP/) | Panduan Harness: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
+**Spesifikasi & Standar:** [IETF Internet-Draft (`draft-mufid-actp-02`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [Portal Spesifikasi ACTP](https://zanderodev.github.io/ACTP/) | Panduan Harness: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
 
 *(English version: [README.md](README.md))*
 
@@ -9,7 +9,7 @@
 - **Penulis:** M. Ilham Mufid
 - **Lisensi:** Apache-2.0
 - **Versi Rust Minimum (MSRV):** **Rust 1.77+** (dibutuhkan `rusqlite 0.32`; paket `rustc` 1.75 bawaan `apt` terlalu lama-pasang lewat `rustup`).
-- **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, regex waktu linear, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, serta CLI/stdio runner). Adapter MCP stdio/HTTP, baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **23 uji konformansi & adversarial** (dibanding 73 probe mandiri di repo Python).
+- **Catatan Cakupan (Bukan Port Penuh):** Repositori ini mem-porting **mesin inti broker & primitif protokol `v1.1.0` (`draft-mufid-actp-02`)** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, HMAC-CAS 128-bit + spillover SQLite, Session Register Monotonik `$0..$255`, State-Budgeted Thompson NFA `<= 512` state / `<= 1.024` epsilon, `ValueGuard` deklaratif dengan proyeksi kolom tabel `$0.field`, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio, serta CLI/stdio runner). Baseline simulasi, benchmark LLM live, dan paper LaTeX tetap berada di repo Python. Suite uji native Rust berisi **41 uji konformansi, keamanan, v1.1.0 & gateway** (`cargo test --release`, 0 warning) berdampingan dengan 147 probe adversarial mandiri di repo Python.
 
 
 ## Video Ringkasan Arsitektur (60 Detik)
@@ -34,6 +34,13 @@ Diukur pada mesin Linux x86_64 yang sama (`cargo run --release --bin actp-bench`
 | **20k baris `filter+join+sort+spillover` (cap 256 KB)** | `63,31 ms` (1 spill) | **`71,95 ms`** (5 spill SQLite WAL) | Setara (didominasi I/O spillover SQLite WAL) |
 | **Uji balap TOCTOU 20 thread** | `WINS=1` | **`WINS=1`** | 100% atomik |
 | **Uji paritas lintas-bahasa (`scripts/parity_test.py`)** | Referensi | **8/8 identik** | Terverifikasi lewat `actp-cli --stdio` |
+| **Suite Konformansi, Keamanan, v1.1.0 & Gateway** | **16/16** inti · **8/8** gw · **4/4** v1.1.0 · **147/147** probe | **41/41 PASS** (`cargo test --release`, 0 warning) | Paritas 100% untuk register `$0..$255`, State-Budgeted NFA & `ValueGuard` |
+| **Fuzzing & Konkurensi 20-Thread** | **100.020 ops · 0 gagal** | Terverifikasi atomik (`WINS=1`) | Gerbang rilis lintas-repo `v1.1.0` |
+
+## State-Budgeted Thompson NFA Terpadu (Paritas `v1.1.0`)
+
+- **Paritas Python & `ACTP-RS`:** Mulai `v1.1.0` (`draft-mufid-actp-02`), Python dan Rust menegakkan kontrak anggaran state NFA saat kompilasi yang sama persis (`<= 512` state NFA, `<= 1.024` transisi epsilon, kedalaman grup `<= 16`, batas *bounded-repeat* `<= 64`, pengecekan ledakan sebelum alokasi untuk menolak pola seperti `(a{100}){100}` sebagai `UNSAFE_REGEX`), ditambah batas panjang pola (`128`), panjang input (`4.096`), dan total pindaian per rencana (`65.536`).
+- **Eksekusi waktu linear:** Python menjalankan Thompson NFA *pure-stdlib* dengan *visited-set epsilon-closure* (`(a*)+`), sedangkan `ACTP-RS` memakai mesin finite-automaton crate `regex`, keduanya menjamin waktu linear $O(|P| \cdot |T|)$ tanpa *catastrophic backtracking*.
 
 ## Benchmark Live LLM: Standard MCP vs. ACTP (`gpt-6.2-astra`, 0 CFG)
 

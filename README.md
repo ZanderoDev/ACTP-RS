@@ -1,6 +1,6 @@
 # ACTP-rs - Pure Rust Core Implementation of ACTP
 
-**Specification & Standards:** [IETF Internet-Draft (`draft-mufid-actp-01`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [ACTP Specification Portal](https://zanderodev.github.io/ACTP/) | Harness Guides: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
+**Specification & Standards:** [IETF Internet-Draft (`draft-mufid-actp-02`)](https://datatracker.ietf.org/doc/draft-mufid-actp/) | [ACTP Specification Portal](https://zanderodev.github.io/ACTP/) | Harness Guides: [Claude Code](https://zanderodev.github.io/ACTP/guides/claude-code-mcp.html), [Codex](https://zanderodev.github.io/ACTP/guides/codex-mcp.html), [Hermes](https://zanderodev.github.io/ACTP/guides/hermes-agent-mcp.html), [VS Code](https://zanderodev.github.io/ACTP/guides/vscode-mcp.html)
 
 *(Bahasa Indonesia: [README.id.md](README.id.md))*
 
@@ -9,7 +9,7 @@
 - **Author:** M. Ilham Mufid
 - **License:** Apache-2.0
 - **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old-install via `rustup`).
-- **Scope Note (Not a Full Port):** This repository ports the **core broker engine** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, linear-time regex, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's MCP stdio/HTTP adapters, simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native test suite has **37 conformance, gateway & adversarial tests** (versus 123 standalone probes in the Python reference).
+- **Scope Note (Not a Full Port):** This repository ports the **core broker engine & `v1.1.0` (`draft-mufid-actp-02`) protocol primitives** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, Monotonic Session Registers `$0..$255`, State-Budgeted Thompson NFA `<= 512` states / `<= 1,024` epsilons, Declarative Linear `ValueGuard` with single-level `$0.field` column projection, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio server, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native Rust test suite has **41 conformance, security, v1.1.0 & gateway tests** (`cargo test --release`, 0 warnings) alongside 147 standalone adversarial probes in the Python reference.
 
 
 ## Overview Video
@@ -30,11 +30,13 @@ Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench
 | **20k-row `filter+join+sort+spillover` (256 KB RAM cap)** | `63.31 ms` (1 spill) | **`71.95 ms`** (5 SQLite WAL spills) | Comparable (dominated by SQLite WAL spillover I/O) |
 | **20-thread TOCTOU idempotency race** | `WINS=1` | **`WINS=1`** | 100% atomic |
 | **Cross-language parity (`scripts/parity_test.py`)** | Reference | **8/8 identical** | Verified against `actp-cli --stdio` |
+| **v1.1.0 Conformance, Security & Gateway Suites** | **16/16** core · **8/8** gw · **4/4** v1.1.0 · **147/147** probes | **41/41 PASS** (`cargo test --release`, 0 warnings) | 100% parity for `$0..$255` registers, State-Budgeted NFA & `ValueGuard` |
+| **Fuzzing & 20-Thread Concurrency Gate** | **100,020 ops · 0 failures** | Verified atomic (`WINS=1`) | Cross-repo `v1.1.0` release gate |
 
-## Regex Validator Philosophy Difference
+## Unified State-Budgeted Thompson NFA (`v1.1.0` Parity)
 
-- **Python reference:** Uses a 3-layer defense combining static heuristic pattern rejection (e.g., rejecting `a*a*b` and `\w*\w?\w?x`) with a pure-stdlib linear-time Thompson NFA (`LinearRegexEngine`) and character/deadline budgets.
-- **ACTP-rs:** Relies directly on the Rust `regex` crate's guaranteed $O(|P| \cdot |T|)$ finite-automaton engine (zero backtracking), rejecting non-regular features (backreferences, lookarounds) and enforcing pattern length (`128`), input length (`4,096`), and per-plan scan (`65,536`) caps.
+- **Python reference & `ACTP-RS` parity:** As of `v1.1.0` (`draft-mufid-actp-02`), both Python and Rust enforce the exact same compile-time NFA state-budget contract (`<= 512` NFA states, `<= 1,024` epsilon transitions, `<= 16` group nesting depth, `<= 64` bounded repeat, pre-allocation bounded-repeat explosion checks rejecting patterns like `(a{100}){100}` as `UNSAFE_REGEX`), plus pattern length (`128`), input length (`4,096`), and per-plan scan (`65,536`) caps.
+- **Linear-time execution:** Python runs a pure-stdlib Thompson NFA with visited-set epsilon-closure cycle safety (`(a*)+`), while `ACTP-RS` runs the Rust `regex` finite-automaton engine, both guaranteeing $O(|P| \cdot |T|)$ linear time with zero catastrophic backtracking.
 
 ## Live LLM Benchmark: Standard MCP vs. ACTP (`gpt-6.2-astra`, 0 CFG)
 
