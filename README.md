@@ -9,7 +9,7 @@
 - **Author:** M. Ilham Mufid
 - **License:** Apache-2.0
 - **Minimum Supported Rust Version (MSRV):** **Rust 1.77+** (required by `rusqlite 0.32`; Debian/Ubuntu `apt` Rust 1.75 is too old-install via `rustup`).
-- **Scope Note (Not a Full Port):** This repository ports the **core broker engine & `v1.1.0` (`draft-mufid-actp-02`) protocol primitives** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, Monotonic Session Registers `$0..$255`, State-Budgeted Thompson NFA `<= 512` states / `<= 1,024` epsilons, Declarative Linear `ValueGuard` with single-level `$0.field` column projection, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio server, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native Rust test suite has **41 conformance, security, v1.1.0 & gateway tests** (`cargo test --release`, 0 warnings) alongside 147 standalone adversarial probes in the Python reference.
+- **Scope Note (Not a Full Port):** This repository ports the **core broker engine & `v1.1.0` (`draft-mufid-actp-02`) protocol primitives** (`ACTP-IR` parser/VM, Dual-Lattice IFC & PC-taint, 128-bit HMAC-CAS + SQLite spillover, Monotonic Session Registers `$0..$255`, State-Budgeted Thompson NFA `<= 512` states / `<= 1,024` epsilons, Declarative Linear `ValueGuard` with single-level `$0.field` column projection, `ACTP-SGIE`, `ACTP-AutoGate`, `TieredQExtract`, Dual-Era Gateway HTTP/stdio server, plus a standalone CLI/stdio runner). It intentionally omits the Python repo's simulated baseline harness, live LLM/Q-LLM evaluation suite, and LaTeX paper. Its native Rust test suite has **41 conformance, security, v1.1.0 & gateway tests** (`cargo test --release`, 0 warnings) alongside 155 standalone adversarial probes in the Python reference.
 
 
 ## Overview Video
@@ -30,7 +30,7 @@ Measured on the same Linux x86_64 machine (`cargo run --release --bin actp-bench
 | **20k-row `filter+join+sort+spillover` (256 KB RAM cap)** | `63.31 ms` (1 spill) | **`71.95 ms`** (5 SQLite WAL spills) | Comparable (dominated by SQLite WAL spillover I/O) |
 | **20-thread TOCTOU idempotency race** | `WINS=1` | **`WINS=1`** | 100% atomic |
 | **Cross-language parity (`scripts/parity_test.py`)** | Reference | **8/8 identical** | Verified against `actp-cli --stdio` |
-| **v1.1.0 Conformance, Security & Gateway Suites** | **16/16** core · **8/8** gw · **4/4** v1.1.0 · **147/147** probes | **41/41 PASS** (`cargo test --release`, 0 warnings) | 100% parity for `$0..$255` registers, State-Budgeted NFA & `ValueGuard` |
+| **v1.1.0 Conformance, Security & Gateway Suites** | **16/16** core · **8/8** gw · **4/4** v1.1.0 · **155/155** probes | **41/41 PASS** (`cargo test --release`, 0 warnings) | 100% parity for `$0..$255` registers, State-Budgeted NFA & `ValueGuard` |
 | **Fuzzing & 20-Thread Concurrency Gate** | **100,020 ops · 0 failures** | Verified atomic (`WINS=1`) | Cross-repo `v1.1.0` release gate |
 
 ## Unified State-Budgeted Thompson NFA (`v1.1.0` Parity)
