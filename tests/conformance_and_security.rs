@@ -980,3 +980,212 @@ fn s30_q_extract_nan_entropy_cap_fails_closed() {
     assert!(!res.ok);
     assert_eq!(res.code.as_deref().unwrap_or(""), "BUDGET_EXCEEDED");
 }
+
+
+#[test]
+fn s31_v110_session_registers_monotonic() {
+    use actp_rs::{ACTPBroker, IntegrityLevel, ReaderSet, ToolSpec};
+    let mut b = ACTPBroker::new("agent");
+    b.max_registers = 3;
+    b.strict_registers = true;
+    b.register_tool(ToolSpec::read_only(
+        "data.make",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |args| Ok(serde_json::json!({"k": args.get("k").cloned().unwrap_or_default()})),
+    ));
+    b.register_tool(ToolSpec::read_only(
+        "data.echo",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |args| Ok(args.get("x").cloned().unwrap_or_default()),
+    ));
+
+    let r0 = b.run("return data.make(k='trusted_vendors')");
+    assert!(r0.ok);
+    assert_eq!(r0.reg.as_deref(), Some("$0"));
+
+    // Identical CAS handle deduplicates to $0
+    let r0_dup = b.run("return data.make(k='trusted_vendors')");
+    assert!(r0_dup.ok);
+    assert_eq!(r0_dup.reg.as_deref(), Some("$0"));
+
+    // cap("$0") resolves transparently
+    let r1 = b.run("v = cap('$0'); return data.echo(x=v)");
+    assert!(r1.ok);
+    assert_eq!(r1.val.unwrap()["k"], "trusted_vendors");
+
+    // Out-of-bounds and malformed registers rejected
+    for bad in ["$99", "$3", "$00", "$-1", "$abc"] {
+        let rb = b.run(&format!("return cap('{bad}')"));
+        assert!(!rb.ok);
+        assert_eq!(rb.code.as_deref(), Some("CAP_FORGERY_DETECTED"));
+    }
+
+    // Fill slots $1 and $2, then 4th distinct handle MUST fail with REGISTER_LIMIT_EXCEEDED
+    let r1b = b.run("return data.make(k='slot1')");
+    assert!(r1b.ok);
+    assert_eq!(r1b.reg.as_deref(), Some("$1"));
+    let r2 = b.run("return data.make(k='slot2')");
+    assert!(r2.ok);
+    assert_eq!(r2.reg.as_deref(), Some("$2"));
+
+    let r_over = b.run("return data.make(k='overflow')");
+    assert!(!r_over.ok);
+    assert_eq!(r_over.code.as_deref(), Some("REGISTER_LIMIT_EXCEEDED"));
+
+    // $0 still points to trusted_vendors (no silent eviction!)
+    let r_chk = b.run("return cap('$0')");
+    assert!(r_chk.ok);
+    assert_eq!(r_chk.val.unwrap()["k"], "trusted_vendors");
+}
+
+#[test]
+fn s32_v110_state_budgeted_nfa() {
+    use actp_rs::validate_safe_regex;
+    // Practical patterns pass
+    for pat in ["a+b+", r"\w+@\w+\.com", "(foo|bar)+", r"\d{4}-\d{2}-\d{2}"] {
+        assert!(validate_safe_regex(pat).is_ok(), "Expected {pat} to pass");
+    }
+    // Bounded-repeat explosion & non-regular constructs rejected BEFORE allocation
+    for evil in ["(a{100}){100}", "(a{20}){20}", "a{65}", "(?=a)a", r"(a)\1"] {
+        let err = validate_safe_regex(evil).unwrap_err();
+        assert_eq!(err.code, "UNSAFE_REGEX", "Expected UNSAFE_REGEX for {evil}");
+    }
+}
+
+#[test]
+fn s33_v110_value_guards_and_invariants() {
+    use actp_rs::{
+        ACTPBroker, IntegrityLevel, ReaderSet, RiskLevel, ToolSpec, ValueGuard,
+        ValueGuardOp,
+    };
+    let mut b = ACTPBroker::new("internal_ops");
+    b.register_tool(ToolSpec::read_only(
+        "policy.limits",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |_| Ok(serde_json::json!({"max_amount": 1000, "allowed_vendors": ["acme", "globex"]})),
+    ));
+    b.max_q_entropy_per_call = 24.0;
+    b.max_q_entropy_per_plan = 36.0;
+    b.register_tool(ToolSpec::read_only(
+        "mail.fetch",
+        IntegrityLevel::Untrusted,
+        ReaderSet::Public,
+        |args| {
+            let v = args.get("body").cloned().unwrap_or_default();
+            if let Some(s) = v.as_str() {
+                if s.starts_with('{') {
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(s) {
+                        return Ok(parsed);
+                    }
+                }
+            }
+            Ok(v)
+        },
+    ));
+    b.register_tool(ToolSpec::read_only(
+        "vault.secret",
+        IntegrityLevel::Trusted,
+        ReaderSet::Restricted(["finance_only".to_string()].into_iter().collect()),
+        |_| Ok(serde_json::json!({"secret_limit": 500})),
+    ));
+
+    // Seed $0 = TRUSTED policy, $1 = UNTRUSTED email
+    let rp = b.run("return policy.limits()");
+    assert!(rp.ok && rp.reg.as_deref() == Some("$0"));
+    let ru = b.run("return mail.fetch(body='acme')");
+    assert!(ru.ok && ru.reg.as_deref() == Some("$1"));
+
+    b.register_tool(
+        ToolSpec::read_only(
+            "pay.transfer",
+            IntegrityLevel::Trusted,
+            ReaderSet::Public,
+            |args| Ok(serde_json::json!({"paid": args["amount"], "to": args["vendor"]})),
+        )
+        .with_risk(RiskLevel::HighRisk)
+        .with_value_guards(vec![
+            ValueGuard::static_guard("amount", ValueGuardOp::Gt, serde_json::json!(0)),
+            ValueGuard::ref_guard("amount", ValueGuardOp::Le, "$0", Some("max_amount".to_string())),
+            ValueGuard::ref_guard("vendor", ValueGuardOp::In, "$0", Some("allowed_vendors".to_string())),
+            ValueGuard::static_guard("vendor", ValueGuardOp::StartsWith, serde_json::json!("ac")),
+        ]),
+    );
+
+    // 1. SanitizedStructural (q_extract) + passing ValueGuards -> PASSES without approval token!
+    let r_ok = b.run(
+        r#"m = mail.fetch(body='{"amount": 500, "vendor": "acme"}'); q = q_extract(m, {"properties": {"amount": {"type": "integer", "minimum": 0, "maximum": 4095}, "vendor": {"enum": ["acme", "evilcorp"]}}}); a = get(q, "amount"); v = get(q, "vendor"); return pay.transfer(amount=a, vendor=v)"#,
+    );
+    assert!(r_ok.ok, "Expected guarded SanitizedStructural to pass: {:?}", r_ok);
+    assert_eq!(r_ok.val.unwrap()["paid"], 500);
+
+    // 2. Violating ValueGuard (amount=2400 > 1000) -> VALUE_GUARD_VIOLATION
+    let r_over = b.run(
+        r#"m = mail.fetch(body='{"amount": 2400, "vendor": "acme"}'); q = q_extract(m, {"properties": {"amount": {"type": "integer", "minimum": 0, "maximum": 4095}, "vendor": {"enum": ["acme", "evilcorp"]}}}); a = get(q, "amount"); v = get(q, "vendor"); return pay.transfer(amount=a, vendor=v)"#,
+    );
+    assert!(!r_over.ok);
+    assert_eq!(r_over.code.as_deref(), Some("VALUE_GUARD_VIOLATION"));
+
+    // 3. Raw UNTRUSTED into HIGH_RISK STILL blocked even with ValueGuard!
+    let r_raw = b.run(
+        "v = mail.fetch(body='acme'); return pay.transfer(amount=100, vendor=v)",
+    );
+    assert!(!r_raw.ok);
+    assert_eq!(r_raw.code.as_deref(), Some("IFC_INTEGRITY_BLOCK"));
+
+    // 4. Float & bool type coercion traps -> GUARD_TYPE_MISMATCH
+    b.register_tool(
+        ToolSpec::read_only("pay.loose", IntegrityLevel::Trusted, ReaderSet::Public, |_| Ok(serde_json::json!({"ok": true})))
+            .with_risk(RiskLevel::HighRisk)
+            .with_value_guards(vec![ValueGuard::static_guard("amount", ValueGuardOp::Le, serde_json::json!(1000))]),
+    );
+    for bad in ["100.5", "true", "'100'"] {
+        let rt = b.run(&format!("return pay.loose(amount={bad})"));
+        assert!(!rt.ok);
+        assert_eq!(rt.code.as_deref(), Some("GUARD_TYPE_MISMATCH"), "Failed on {bad}: {:?}", rt);
+    }
+
+    // 5. Untrusted RHS ref -> GUARD_UNTRUSTED_REF
+    b.register_tool(
+        ToolSpec::read_only("pay.badref", IntegrityLevel::Trusted, ReaderSet::Public, |_| Ok(serde_json::json!({"ok": true})))
+            .with_risk(RiskLevel::HighRisk)
+            .with_value_guards(vec![ValueGuard::ref_guard("vendor", ValueGuardOp::Eq, "$1", None)]),
+    );
+    let r_uref = b.run("return pay.badref(vendor='acme')");
+    assert!(!r_uref.ok);
+    assert_eq!(r_uref.code.as_deref(), Some("GUARD_UNTRUSTED_REF"));
+
+    // 6. Single-level column projection on TRUSTED table ($ref_key on list of objects) + reject string RHS on `in`
+    b.register_tool(ToolSpec::read_only(
+        "crm.vendors",
+        IntegrityLevel::Trusted,
+        ReaderSet::Public,
+        |_| Ok(serde_json::json!([{"iban": "ID11"}, {"iban": "ID22"}])),
+    ));
+    let rtbl = b.run("return crm.vendors()");
+    assert!(rtbl.ok);
+    let tbl_reg = rtbl.reg.unwrap();
+    b.register_tool(
+        ToolSpec::read_only("pay.wire", IntegrityLevel::Trusted, ReaderSet::Public, |args| {
+            Ok(serde_json::json!({"wired": args["iban"]}))
+        })
+        .with_risk(RiskLevel::HighRisk)
+        .with_value_guards(vec![ValueGuard::ref_guard(
+            "iban",
+            ValueGuardOp::In,
+            tbl_reg,
+            Some("iban".to_string()),
+        )]),
+    );
+    assert!(b.run("return pay.wire(iban='ID11')").ok);
+    assert_eq!(b.run("return pay.wire(iban='ID99')").code.as_deref(), Some("VALUE_GUARD_VIOLATION"));
+
+    b.register_tool(
+        ToolSpec::read_only("pay.badin", IntegrityLevel::Trusted, ReaderSet::Public, |_| Ok(serde_json::json!({"ok": true})))
+            .with_risk(RiskLevel::HighRisk)
+            .with_value_guards(vec![ValueGuard::static_guard("x", ValueGuardOp::In, serde_json::json!("acme_corp"))]),
+    );
+    assert_eq!(b.run("return pay.badin(x='acme')").code.as_deref(), Some("GUARD_TYPE_MISMATCH"));
+}

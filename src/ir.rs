@@ -84,6 +84,7 @@ pub enum Expr {
         target: Box<Expr>,
         key: String,
     },
+    Cap(String),
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +129,238 @@ pub enum Pred {
     },
 }
 
-/// Validate regex statically and ensure it compiles under Rust's guaranteed linear-time `regex` crate.
+pub const MAX_NFA_STATES: usize = 512;
+pub const MAX_NFA_EPSILONS: usize = 1024;
+pub const MAX_REGEX_GROUP_DEPTH: usize = 16;
+pub const MAX_BOUNDED_REPEAT: usize = 64;
+
+/// Deterministic compile-time NFA state & epsilon-transition budget estimator (ACTP v1.1.0).
+/// Prevents bounded-repeat state explosions like `(a{100}){100}` BEFORE any memory allocation.
+fn check_nfa_budget(pattern: &str) -> ACTPResult<(usize, usize)> {
+    struct BudgetParser<'a> {
+        b: &'a [u8],
+        pos: usize,
+        depth: usize,
+        total_states: usize,
+        total_eps: usize,
+    }
+    impl<'a> BudgetParser<'a> {
+        fn add_cost(&mut self, states: usize, eps: usize) -> ACTPResult<()> {
+            self.total_states = self.total_states.saturating_add(states);
+            self.total_eps = self.total_eps.saturating_add(eps);
+            if self.total_states > MAX_NFA_STATES {
+                return Err(ACTPError::compile(
+                    "UNSAFE_REGEX",
+                    format!("Regex exceeds max NFA state budget ({MAX_NFA_STATES})."),
+                ));
+            }
+            if self.total_eps > MAX_NFA_EPSILONS {
+                return Err(ACTPError::compile(
+                    "UNSAFE_REGEX",
+                    format!("Regex exceeds max NFA epsilon-transition budget ({MAX_NFA_EPSILONS})."),
+                ));
+            }
+            Ok(())
+        }
+        fn parse_alt(&mut self) -> ACTPResult<(usize, usize)> {
+            let (mut s, mut e) = self.parse_concat()?;
+            let mut branches = 1usize;
+            while self.pos < self.b.len() && self.b[self.pos] == b'|' {
+                self.pos += 1;
+                let (bs, be) = self.parse_concat()?;
+                s = s.saturating_add(bs);
+                e = e.saturating_add(be);
+                branches += 1;
+            }
+            if branches > 1 {
+                self.add_cost(2, branches * 2)?;
+                s = s.saturating_add(2);
+                e = e.saturating_add(branches * 2);
+            }
+            Ok((s, e))
+        }
+        fn parse_concat(&mut self) -> ACTPResult<(usize, usize)> {
+            let mut s = 0usize;
+            let mut e = 0usize;
+            let mut parts = 0usize;
+            while self.pos < self.b.len() && self.b[self.pos] != b')' && self.b[self.pos] != b'|' {
+                let (ps, pe) = self.parse_quant()?;
+                s = s.saturating_add(ps);
+                e = e.saturating_add(pe);
+                if parts > 0 {
+                    self.add_cost(0, 1)?;
+                    e = e.saturating_add(1);
+                }
+                parts += 1;
+            }
+            if parts == 0 {
+                self.add_cost(1, 0)?;
+                return Ok((1, 0));
+            }
+            Ok((s, e))
+        }
+        fn parse_quant(&mut self) -> ACTPResult<(usize, usize)> {
+            let (mut fs, mut fe) = self.parse_atom()?;
+            if self.pos < self.b.len() {
+                match self.b[self.pos] {
+                    b'*' | b'+' | b'?' => {
+                        let q = self.b[self.pos];
+                        self.pos += 1;
+                        if self.pos < self.b.len() && self.b[self.pos] == b'?' {
+                            self.pos += 1;
+                        }
+                        let extra_e = if q == b'*' { 4 } else { 3 };
+                        self.add_cost(2, extra_e)?;
+                        fs = fs.saturating_add(2);
+                        fe = fe.saturating_add(extra_e);
+                    }
+                    b'{' => {
+                        let save = self.pos;
+                        self.pos += 1;
+                        let mut lo_s = String::new();
+                        while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                            lo_s.push(self.b[self.pos] as char);
+                            self.pos += 1;
+                        }
+                        let mut has_comma = false;
+                        let mut hi_s = String::new();
+                        if self.pos < self.b.len() && self.b[self.pos] == b',' {
+                            has_comma = true;
+                            self.pos += 1;
+                            while self.pos < self.b.len() && self.b[self.pos].is_ascii_digit() {
+                                hi_s.push(self.b[self.pos] as char);
+                                self.pos += 1;
+                            }
+                        }
+                        if self.pos < self.b.len() && self.b[self.pos] == b'}' && (!lo_s.is_empty() || !hi_s.is_empty()) {
+                            self.pos += 1;
+                            if self.pos < self.b.len() && self.b[self.pos] == b'?' {
+                                self.pos += 1;
+                            }
+                            let lo: usize = if lo_s.is_empty() { 0 } else {
+                                lo_s.parse().map_err(|_| ACTPError::compile("UNSAFE_REGEX", "Bounded quantifier overflow."))?
+                            };
+                            let hi_opt: Option<usize> = if !has_comma {
+                                Some(lo)
+                            } else if hi_s.is_empty() {
+                                None
+                            } else {
+                                Some(hi_s.parse().map_err(|_| ACTPError::compile("UNSAFE_REGEX", "Bounded quantifier overflow."))?)
+                            };
+                            if lo > MAX_BOUNDED_REPEAT || hi_opt.map(|h| h > MAX_BOUNDED_REPEAT).unwrap_or(false) {
+                                return Err(ACTPError::compile(
+                                    "UNSAFE_REGEX",
+                                    format!("Bounded quantifier exceeds safe linear NFA expansion limit ({MAX_BOUNDED_REPEAT})."),
+                                ));
+                            }
+                            if let Some(hi) = hi_opt {
+                                if hi < lo {
+                                    return Err(ACTPError::compile("INVALID_REGEX", "Invalid quantifier range {m,n} with n < m."));
+                                }
+                            }
+                            let total_copies = match hi_opt {
+                                None => lo.saturating_add(1),
+                                Some(h) => h,
+                            };
+                            let clones = total_copies.saturating_sub(1);
+                            let extra_ws = match hi_opt {
+                                None => 2,
+                                Some(h) => 2 * (h - lo),
+                            };
+                            let extra_we = match hi_opt {
+                                None => 4 + clones,
+                                Some(h) => 3 * (h - lo) + clones,
+                            };
+                            let add_s = fs.saturating_mul(clones).saturating_add(extra_ws);
+                            let add_e = fe.saturating_mul(clones).saturating_add(extra_we);
+                            self.add_cost(add_s, add_e)?;
+                            fs = fs.saturating_add(add_s);
+                            fe = fe.saturating_add(add_e);
+                        } else {
+                            self.pos = save;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok((fs, fe))
+        }
+        fn parse_atom(&mut self) -> ACTPResult<(usize, usize)> {
+            let ch = self.b[self.pos];
+            self.pos += 1;
+            match ch {
+                b'(' => {
+                    self.depth += 1;
+                    if self.depth > MAX_REGEX_GROUP_DEPTH {
+                        return Err(ACTPError::compile(
+                            "UNSAFE_REGEX",
+                            format!("Regex group nesting exceeds safe limit ({MAX_REGEX_GROUP_DEPTH})."),
+                        ));
+                    }
+                    if self.pos < self.b.len() && self.b[self.pos] == b'?' {
+                        self.pos += 1;
+                        if self.pos < self.b.len() && self.b[self.pos] == b':' {
+                            self.pos += 1;
+                        } else {
+                            return Err(ACTPError::compile("UNSAFE_REGEX", "Lookarounds/unsupported group extensions are disallowed."));
+                        }
+                    }
+                    let res = self.parse_alt()?;
+                    if self.pos >= self.b.len() || self.b[self.pos] != b')' {
+                        return Err(ACTPError::compile("INVALID_REGEX", "Unmatched '(' in regex."));
+                    }
+                    self.pos += 1;
+                    self.depth -= 1;
+                    Ok(res)
+                }
+                b'[' => {
+                    if self.pos < self.b.len() && self.b[self.pos] == b'^' {
+                        self.pos += 1;
+                    }
+                    let mut first = true;
+                    while self.pos < self.b.len() {
+                        let c = self.b[self.pos];
+                        if c == b']' && !first {
+                            self.pos += 1;
+                            self.add_cost(2, 0)?;
+                            return Ok((2, 0));
+                        }
+                        first = false;
+                        self.pos += 1;
+                        if c == b'\\' && self.pos < self.b.len() {
+                            self.pos += 1;
+                        }
+                    }
+                    Err(ACTPError::compile("INVALID_REGEX", "Unterminated character class '['."))
+                }
+                b'\\' => {
+                    if self.pos >= self.b.len() {
+                        return Err(ACTPError::compile("INVALID_REGEX", "Trailing backslash in regex."));
+                    }
+                    self.pos += 1;
+                    self.add_cost(2, 0)?;
+                    Ok((2, 0))
+                }
+                _ => {
+                    self.add_cost(2, 0)?;
+                    Ok((2, 0))
+                }
+            }
+        }
+    }
+    let mut p = BudgetParser {
+        b: pattern.as_bytes(),
+        pos: 0,
+        depth: 0,
+        total_states: 0,
+        total_eps: 0,
+    };
+    let _ = p.parse_alt()?;
+    Ok((p.total_states, p.total_eps))
+}
+
+/// Validate regex statically with State-Budgeted Thompson NFA limits (<=512 states, <=1024 epsilons)
+/// and compile under Rust's guaranteed linear-time `regex` crate.
 pub fn validate_safe_regex(pattern: &str) -> ACTPResult<regex::Regex> {
     if pattern.len() > MAX_REGEX_PATTERN_CHARS {
         return Err(ACTPError::compile(
@@ -156,6 +388,8 @@ pub fn validate_safe_regex(pattern: &str) -> ACTPResult<regex::Regex> {
             ));
         }
     }
+    // Pre-allocation NFA state & epsilon budget enforcement (parity with Python ACTP v1.1.0)
+    check_nfa_budget(pattern)?;
     RegexBuilder::new(pattern)
         .size_limit(1 << 20)
         .dfa_size_limit(1 << 20)
@@ -708,6 +942,21 @@ impl Parser {
                         target: Box::new(target),
                         key,
                     });
+                }
+                if ident == "cap" && *self.peek_n(1) == Tok::LParen {
+                    self.next();
+                    self.expect(Tok::LParen)?;
+                    let handle_ref = match self.next() {
+                        Tok::Str(s) => s,
+                        _ => {
+                            return Err(ACTPError::compile(
+                                "COMPILE_ERROR",
+                                "cap() requires a string literal handle or session register alias.",
+                            ))
+                        }
+                    };
+                    self.expect(Tok::RParen)?;
+                    return Ok(Expr::Cap(handle_ref));
                 }
                 if ident == "template" && *self.peek_n(1) == Tok::LParen {
                     self.next();

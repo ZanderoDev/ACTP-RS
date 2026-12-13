@@ -50,7 +50,13 @@ Real API token usage and end-to-end latency measured live against the official `
 | **W2: 500-Row Log Triage (`ans = 36`)** | `2,146 tok` (2 turns, `22.76 s`) | **`153 tok`** (1 turn, `9.43 s`, broker `5.20 ms`) | **14.03× less tokens (-92.9%)**, **2.41× faster** |
 
 
-## ACTP-RS Gateway vNext (`v1.0.2`)
+## ACTP-RS Gateway vNext (`v1.1.0`)
+
+### What's New in `v1.1.0` (`draft-mufid-actp-02`)
+- **Monotonic Session Register Aliases (`$0..$255`)**: Append-only per-session aliases for `cap://<cid>.<tag>` handles (returned as `"reg": "$N"` and resolved via `cap("$0")`) with zero silent eviction (`REGISTER_LIMIT_EXCEEDED`) and out-of-bounds rejection (`CAP_FORGERY_DETECTED`).
+- **State-Budgeted Thompson NFA (`<= 512` states, `<= 1024` epsilon transitions)**: Replaces rigid syntactic regex bans with compile-time NFA state/epsilon budgets, pre-allocation bounded-repeat explosion protection (`(a{100}){100}` -> `UNSAFE_REGEX`), and visited-set epsilon-closure cycle safety (`(a*)+`), allowing practical patterns (`a+b+`, `\w+@\w+\.com`, `(foo|bar)+`) in guaranteed `O(|P| * |T|)` linear time.
+- **Declarative Linear Value Guards (`ValueGuard`)**: Broker-side loop-free predicates (`==`, `!=`, `<`, `<=`, `>`, `>=`, `in`, `startswith`) over resolved JCS arguments (static constants or `TRUSTED` `$ref` handles, strict int/type discipline rejecting floats/coercion via `GUARD_TYPE_MISMATCH`), authorizing `ENDORSED` inputs on `HIGH_SINK` tools without manual approval iff `control_plane_taint == TRUSTED` and all guards pass.
+
 
 `actp-cli` now includes a pure-Rust, zero-extra-dependency **Dual-Era MCP Gateway** (`2026-07-28` + Legacy `2025-11-25`) with byte-for-byte HKDF-SHA256 parity with Python `ACTP`, per-harness Bearer auth (`0600`), Host/Origin guards, SQLite Registry, and Atomic Approval Queue (`PENDING -> APPROVED -> EXECUTING -> CONSUMED / FAILED / UNKNOWN`):
 

@@ -15,6 +15,54 @@ use std::time::{Duration, Instant};
 
 pub type ToolHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ValueGuardOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    StartsWith,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ValueGuard {
+    pub arg: String,
+    pub op: ValueGuardOp,
+    pub value: Option<Value>,
+    pub ref_handle: Option<String>,
+    pub ref_key: Option<String>,
+}
+
+impl ValueGuard {
+    pub fn static_guard(arg: impl Into<String>, op: ValueGuardOp, value: Value) -> Self {
+        Self {
+            arg: arg.into(),
+            op,
+            value: Some(value),
+            ref_handle: None,
+            ref_key: None,
+        }
+    }
+
+    pub fn ref_guard(
+        arg: impl Into<String>,
+        op: ValueGuardOp,
+        ref_handle: impl Into<String>,
+        ref_key: Option<String>,
+    ) -> Self {
+        Self {
+            arg: arg.into(),
+            op,
+            value: None,
+            ref_handle: Some(ref_handle.into()),
+            ref_key,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolSpec {
     pub name: String,
@@ -28,6 +76,7 @@ pub struct ToolSpec {
     pub egress_principal: String,
     pub handler: ToolHandler,
     pub compensation: Option<ToolHandler>,
+    pub value_guards: Vec<ValueGuard>,
 }
 
 impl ToolSpec {
@@ -51,7 +100,13 @@ impl ToolSpec {
             egress_principal: "internal_ops".to_string(),
             handler: Arc::new(handler),
             compensation: None,
+            value_guards: Vec::new(),
         }
+    }
+
+    pub fn with_value_guards(mut self, guards: Vec<ValueGuard>) -> Self {
+        self.value_guards = guards;
+        self
     }
 
     pub fn with_risk(mut self, risk: RiskLevel) -> Self {
@@ -108,6 +163,8 @@ pub struct RunOutcome {
     pub rolled_back: Vec<String>,
     #[serde(default)]
     pub content_withheld: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reg: Option<String>,
 }
 
 struct IdemEntry {
@@ -161,6 +218,23 @@ pub struct ACTPBroker {
     used_nonces: Mutex<HashSet<String>>,
     session_q_bits: Mutex<f64>,
     vault_secrets: Vec<String>,
+    pub max_registers: usize,
+    pub strict_registers: bool,
+    registers: Mutex<RegisterTable>,
+}
+
+struct RegisterTable {
+    reg_to_handle: Vec<String>,
+    handle_to_reg: HashMap<String, String>,
+}
+
+impl RegisterTable {
+    fn new() -> Self {
+        Self {
+            reg_to_handle: Vec::new(),
+            handle_to_reg: HashMap::new(),
+        }
+    }
 }
 
 impl ACTPBroker {
@@ -211,7 +285,160 @@ impl ACTPBroker {
             used_nonces: Mutex::new(HashSet::new()),
             session_q_bits: Mutex::new(0.0),
             vault_secrets: Vec::new(),
+            max_registers: 256,
+            strict_registers: false,
+            registers: Mutex::new(RegisterTable::new()),
         }
+    }
+
+    pub fn allocate_register(&self, handle: &str) -> ACTPResult<String> {
+        self.heap.lock().unwrap().verify_handle(handle)?;
+        let mut tbl = self.registers.lock().unwrap();
+        if let Some(existing) = tbl.handle_to_reg.get(handle) {
+            return Ok(existing.clone());
+        }
+        if tbl.reg_to_handle.len() >= self.max_registers {
+            return Err(ACTPError::new(
+                "REGISTER_LIMIT_EXCEEDED",
+                format!(
+                    "Session register limit ({}) exhausted; silent eviction is disallowed.",
+                    self.max_registers
+                ),
+            ));
+        }
+        let idx = tbl.reg_to_handle.len();
+        let reg = format!("${idx}");
+        tbl.reg_to_handle.push(handle.to_string());
+        tbl.handle_to_reg.insert(handle.to_string(), reg.clone());
+        Ok(reg)
+    }
+
+    fn bind_register_for_response(&self, handle: &str) -> ACTPResult<Option<String>> {
+        let mut tbl = self.registers.lock().unwrap();
+        if let Some(existing) = tbl.handle_to_reg.get(handle) {
+            return Ok(Some(existing.clone()));
+        }
+        if tbl.reg_to_handle.len() >= self.max_registers {
+            if self.strict_registers {
+                return Err(ACTPError::new(
+                    "REGISTER_LIMIT_EXCEEDED",
+                    format!(
+                        "Session register limit ({}) exhausted; silent eviction is disallowed.",
+                        self.max_registers
+                    ),
+                ));
+            }
+            return Ok(None);
+        }
+        let idx = tbl.reg_to_handle.len();
+        let reg = format!("${idx}");
+        tbl.reg_to_handle.push(handle.to_string());
+        tbl.handle_to_reg.insert(handle.to_string(), reg.clone());
+        Ok(Some(reg))
+    }
+
+    pub fn resolve_handle(&self, reference: &str) -> ACTPResult<String> {
+        if let Some(rest) = reference.strip_prefix('$') {
+            if rest.is_empty()
+                || (rest.len() > 1 && rest.starts_with('0'))
+                || !rest.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Err(ACTPError::preflight(
+                    "CAP_FORGERY_DETECTED",
+                    format!("Malformed session register alias '{reference}'."),
+                ));
+            }
+            let idx: usize = rest.parse().map_err(|_| {
+                ACTPError::preflight(
+                    "CAP_FORGERY_DETECTED",
+                    format!("Invalid session register alias '{reference}'."),
+                )
+            })?;
+            let handle = {
+                let tbl = self.registers.lock().unwrap();
+                if idx >= self.max_registers || idx >= tbl.reg_to_handle.len() {
+                    return Err(ACTPError::preflight(
+                        "CAP_FORGERY_DETECTED",
+                        format!("Session register '{reference}' is unallocated or out of bounds."),
+                    ));
+                }
+                tbl.reg_to_handle[idx].clone()
+            };
+            self.heap.lock().unwrap().verify_handle(&handle)?;
+            return Ok(handle);
+        }
+        self.heap.lock().unwrap().verify_handle(reference)?;
+        Ok(reference.to_string())
+    }
+
+    fn evaluate_value_guards(&self, spec: &ToolSpec, args_val: &Value) -> ACTPResult<()> {
+        let obj = args_val
+            .as_object()
+            .ok_or_else(|| ACTPError::new("VALUE_GUARD_VIOLATION", "Tool args must be JSON object."))?;
+        for guard in &spec.value_guards {
+            let lhs = obj.get(&guard.arg).ok_or_else(|| {
+                ACTPError::new(
+                    "VALUE_GUARD_VIOLATION",
+                    format!("ValueGuard target arg '{}' missing in call to '{}'.", guard.arg, spec.name),
+                )
+            })?;
+            let rhs: Value = if let Some(ref rh) = guard.ref_handle {
+                let resolved = self.resolve_handle(rh)?;
+                let (val, lbl) = self.heap.lock().unwrap().get(&resolved)?;
+                if lbl.integrity != IntegrityLevel::Trusted {
+                    return Err(ACTPError::new(
+                        "GUARD_UNTRUSTED_REF",
+                        format!(
+                            "ValueGuard RHS reference '{}' on '{}' must be Trusted (got {:?}).",
+                            rh, spec.name, lbl.integrity
+                        ),
+                    ));
+                }
+                if !lbl.readers.allows(&spec.egress_principal) || !lbl.readers.allows(&self.caller_principal) {
+                    return Err(ACTPError::new(
+                        "IFC_CONFIDENTIALITY_BLOCK",
+                        format!(
+                            "ValueGuard RHS reference '{}' on '{}' blocked to prevent readers oracle leak.",
+                            rh, spec.name
+                        ),
+                    ));
+                }
+                if let Some(ref rk) = guard.ref_key {
+                    match &val {
+                        Value::Object(m) => m.get(rk).cloned().ok_or_else(|| {
+                            ACTPError::new(
+                                "VALUE_GUARD_VIOLATION",
+                                format!("ValueGuard ref_key '{rk}' not found in Trusted reference '{rh}'."),
+                            )
+                        })?,
+                        Value::Array(rows) if rows.iter().all(|r| r.is_object()) => {
+                            let projected: Vec<Value> = rows
+                                .iter()
+                                .filter_map(|r| r.as_object().and_then(|m| m.get(rk)).cloned())
+                                .collect();
+                            Value::Array(projected)
+                        }
+                        _ => {
+                            return Err(ACTPError::new(
+                                "VALUE_GUARD_VIOLATION",
+                                format!("ValueGuard ref_key '{rk}' requires a Trusted object or table (array of objects)."),
+                            ));
+                        }
+                    }
+                } else {
+                    val
+                }
+            } else {
+                guard.value.clone().unwrap_or(Value::Null)
+            };
+            if !eval_value_guard_pred(guard, lhs, &rhs)? {
+                return Err(ACTPError::new(
+                    "VALUE_GUARD_VIOLATION",
+                    format!("ValueGuard failed on '{}.{}' ({:?}).", spec.name, guard.arg, guard.op),
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub fn is_valid_tool_name(name: &str) -> bool {
@@ -305,6 +532,7 @@ impl ACTPBroker {
                     failed_step_index: None,
                     rolled_back: Vec::new(),
                     content_withheld: false,
+                reg: None,
                 }
             }
         };
@@ -322,6 +550,7 @@ impl ACTPBroker {
                 failed_step_index: None,
                 rolled_back: Vec::new(),
                     content_withheld: false,
+                reg: None,
             };
         }
 
@@ -342,6 +571,7 @@ impl ACTPBroker {
                     failed_step_index: Some(step_idx),
                     rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                 };
             }
 
@@ -373,6 +603,7 @@ impl ACTPBroker {
                                     failed_step_index: None, // Redacted to prevent error-oracle leakage
                                     rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                                 };
                             }
                             return RunOutcome {
@@ -384,6 +615,7 @@ impl ACTPBroker {
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                             };
                         }
                     }
@@ -415,6 +647,7 @@ impl ACTPBroker {
                                     failed_step_index: Some(step_idx),
                                     rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                                 };
                             }
                             // Enforce max_rows even on direct return without pipe
@@ -434,9 +667,27 @@ impl ACTPBroker {
                                         failed_step_index: Some(step_idx),
                                         rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                                     };
                                 }
                             }
+                            let reg_alias = match self.bind_register_for_response(&cap) {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    let rb = self.rollback_saga(&mut saga_log);
+                                    return RunOutcome {
+                                        ok: false,
+                                        cap: None,
+                                        val: None,
+                                        code: Some(e.code),
+                                        error: Some(e.message),
+                                        failed_step_index: Some(step_idx),
+                                        rolled_back: rb,
+                                        content_withheld: false,
+                                        reg: None,
+                                    };
+                                }
+                            };
                             let scrubbed = scrub_secrets(&val, &self.vault_secrets);
                             let withheld = self.withhold_untrusted_output && lbl.integrity == IntegrityLevel::Untrusted;
                             return RunOutcome {
@@ -448,6 +699,7 @@ impl ACTPBroker {
                                 failed_step_index: None,
                                 rolled_back: Vec::new(),
                                 content_withheld: withheld,
+                                reg: reg_alias,
                             };
                         }
                         Err(e) => {
@@ -462,6 +714,7 @@ impl ACTPBroker {
                                     failed_step_index: None,
                                     rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                                 };
                             }
                             return RunOutcome {
@@ -473,6 +726,7 @@ impl ACTPBroker {
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
                                 content_withheld: false,
+                reg: None,
                             };
                         }
                     }
@@ -489,6 +743,7 @@ impl ACTPBroker {
             failed_step_index: None,
             rolled_back: Vec::new(),
                     content_withheld: false,
+                reg: None,
         }
     }
 
@@ -559,8 +814,12 @@ impl ACTPBroker {
                 // 3-Tier Biba Integrity (preserving desktop allow_untrusted_low_write policy):
                 // - LowWrite allows Trusted & SanitizedStructural (blocks Untrusted unless allow_untrusted_low_write)
                 // - HighRisk requires Trusted (blocks Untrusted AND SanitizedStructural to stop Within-Schema Value Poisoning)
+                let guard_eligible = spec.risk == RiskLevel::HighRisk
+                    && !spec.value_guards.is_empty()
+                    && pc.integrity == IntegrityLevel::Trusted
+                    && combined.integrity == IntegrityLevel::SanitizedStructural;
                 let integrity_violation = match spec.risk {
-                    RiskLevel::HighRisk => combined.integrity != IntegrityLevel::Trusted,
+                    RiskLevel::HighRisk => combined.integrity != IntegrityLevel::Trusted && !guard_eligible,
                     RiskLevel::LowWrite => !self.allow_untrusted_low_write && combined.integrity == IntegrityLevel::Untrusted,
                     RiskLevel::ReadOnly => false,
                 };
@@ -583,8 +842,8 @@ impl ACTPBroker {
                         ),
                     ));
                 }
-                // HighRisk tools require valid single-use cryptographic ApprovalToken (committed only if full preflight succeeds)
-                if spec.risk == RiskLevel::HighRisk {
+                // HighRisk tools require valid single-use cryptographic ApprovalToken unless authorized by broker-side ValueGuards
+                if spec.risk == RiskLevel::HighRisk && !( !spec.value_guards.is_empty() && pc.integrity == IntegrityLevel::Trusted && combined.integrity != IntegrityLevel::Untrusted ) {
                     let used = self.used_nonces.lock().unwrap();
                     let found = tokens.iter().find(|t| {
                         !used.contains(&t.nonce)
@@ -707,6 +966,11 @@ impl ACTPBroker {
                 Ok(combined)
             }
             Expr::GetField { target, .. } => self.preflight_expr(target, env, pc, p_hash, tokens, pending_nonces),
+            Expr::Cap(handle_ref) => {
+                let resolved = self.resolve_handle(handle_ref)?;
+                let (_, lbl) = self.heap.lock().unwrap().get(&resolved)?;
+                Ok(lbl.join(pc))
+            }
         }
     }
 
@@ -771,6 +1035,9 @@ impl ACTPBroker {
                 }
                 let args_val = Value::Object(args_map);
                 validate_tool_args(spec, &args_val)?;
+                if !spec.value_guards.is_empty() {
+                    self.evaluate_value_guards(spec, &args_val)?;
+                }
 
                 // Atomic per-key idempotency for LowWrite & HighRisk tools
                 let use_idempotency = matches!(spec.risk, RiskLevel::LowWrite | RiskLevel::HighRisk)
@@ -1079,6 +1346,11 @@ impl ACTPBroker {
                 })?;
                 let cap = self.heap.lock().unwrap().put(field_val.clone(), tlbl.clone(), false)?;
                 Ok((cap, field_val, tlbl))
+            }
+            Expr::Cap(handle_ref) => {
+                let resolved = self.resolve_handle(handle_ref)?;
+                let (val, lbl) = self.heap.lock().unwrap().get(&resolved)?;
+                Ok((resolved, val, lbl.join(pc)))
             }
         }
     }
@@ -1661,5 +1933,93 @@ fn cmp_json_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
         (None, None) => Ordering::Equal,
         (None, Some(_)) => Ordering::Less,
         (Some(_), None) => Ordering::Greater,
+    }
+}
+
+
+fn reject_float_json(v: &Value, ctx: &str) -> ACTPResult<()> {
+    if let Value::Number(n) = v {
+        if n.is_f64() && n.as_i64().is_none() && n.as_u64().is_none() {
+            return Err(ACTPError::new(
+                "GUARD_TYPE_MISMATCH",
+                format!("Float values are disallowed in ValueGuard ({ctx}); use exact integers per JCS discipline."),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn json_type_tag(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "bool",
+        Value::Number(_) => "int",
+        Value::String(_) => "str",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+fn strict_json_eq(a: &Value, b: &Value) -> ACTPResult<bool> {
+    reject_float_json(a, "lhs")?;
+    reject_float_json(b, "rhs")?;
+    if json_type_tag(a) != json_type_tag(b) {
+        return Err(ACTPError::new(
+            "GUARD_TYPE_MISMATCH",
+            format!("ValueGuard strict type mismatch: {} vs {}.", json_type_tag(a), json_type_tag(b)),
+        ));
+    }
+    Ok(a == b)
+}
+
+fn eval_value_guard_pred(guard: &ValueGuard, lhs: &Value, rhs: &Value) -> ACTPResult<bool> {
+    reject_float_json(lhs, &guard.arg)?;
+    match guard.op {
+        ValueGuardOp::Eq => strict_json_eq(lhs, rhs),
+        ValueGuardOp::Ne => Ok(!strict_json_eq(lhs, rhs)?),
+        ValueGuardOp::Lt | ValueGuardOp::Le | ValueGuardOp::Gt | ValueGuardOp::Ge => {
+            reject_float_json(rhs, "rhs")?;
+            let li = lhs.as_i64().ok_or_else(|| {
+                ACTPError::new(
+                    "GUARD_TYPE_MISMATCH",
+                    format!("ValueGuard '{}' requires exact i64 LHS (got {}).", guard.arg, json_type_tag(lhs)),
+                )
+            })?;
+            let ri = rhs.as_i64().ok_or_else(|| {
+                ACTPError::new(
+                    "GUARD_TYPE_MISMATCH",
+                    format!("ValueGuard '{}' requires exact i64 RHS (got {}).", guard.arg, json_type_tag(rhs)),
+                )
+            })?;
+            Ok(match guard.op {
+                ValueGuardOp::Lt => li < ri,
+                ValueGuardOp::Le => li <= ri,
+                ValueGuardOp::Gt => li > ri,
+                ValueGuardOp::Ge => li >= ri,
+                _ => unreachable!(),
+            })
+        }
+        ValueGuardOp::StartsWith => {
+            let ls = lhs.as_str().ok_or_else(|| {
+                ACTPError::new("GUARD_TYPE_MISMATCH", format!("ValueGuard '{}' startswith requires str LHS.", guard.arg))
+            })?;
+            let rs = rhs.as_str().ok_or_else(|| {
+                ACTPError::new("GUARD_TYPE_MISMATCH", format!("ValueGuard '{}' startswith requires str RHS.", guard.arg))
+            })?;
+            Ok(ls.starts_with(rs))
+        }
+        ValueGuardOp::In => {
+            let arr = rhs.as_array().ok_or_else(|| {
+                ACTPError::new("GUARD_TYPE_MISMATCH", format!("ValueGuard '{}' in requires array RHS.", guard.arg))
+            })?;
+            let lt = json_type_tag(lhs);
+            for item in arr {
+                reject_float_json(item, "rhs_element")?;
+                if json_type_tag(item) == lt && item == lhs {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
     }
 }

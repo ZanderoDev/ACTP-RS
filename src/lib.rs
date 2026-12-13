@@ -7,7 +7,7 @@ pub mod ifc;
 pub mod ir;
 pub mod mcp;
 
-pub use broker::{ACTPBroker, RunOptions, RunOutcome, ToolSpec};
+pub use broker::{ACTPBroker, RunOptions, RunOutcome, ToolSpec, ValueGuard, ValueGuardOp};
 pub use cas::{scrub_secrets, CASHeap, CasCollection, SQLiteCASBackend};
 pub use error::{ACTPError, ACTPResult};
 pub use extensions::{canonicalize_text, AutoGate, AutoGateDecision, SGIEIndex, TieredQExtract, ToolDoc};
