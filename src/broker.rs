@@ -1896,14 +1896,7 @@ fn eval_pred(
                 // Strict typed ordering: no silent cross-type float <-> str coercion!
                 CmpOp::Lt | CmpOp::Le | CmpOp::Gt | CmpOp::Ge => {
                     let ord = match (lhs, value) {
-                        (Value::Number(a), Value::Number(b)) => {
-                            let af = a.as_f64().unwrap_or(f64::NAN);
-                            let bf = b.as_f64().unwrap_or(f64::NAN);
-                            match af.partial_cmp(&bf) {
-                                Some(o) => o,
-                                None => return Ok(false),
-                            }
-                        }
+                        (Value::Number(a), Value::Number(b)) => cmp_numbers(a, b),
                         (Value::String(a), Value::String(b)) => a.cmp(b),
                         _ => return Ok(false),
                     };
@@ -1920,14 +1913,37 @@ fn eval_pred(
     }
 }
 
+/// Compare stored JSON numbers without rounding 64-bit integers through f64.
+fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::Ordering {
+    fn integer(n: &serde_json::Number) -> Option<i128> {
+        n.as_i64()
+            .map(i128::from)
+            .or_else(|| n.as_u64().map(i128::from))
+    }
+
+    fn mixed(i: i128, f: f64) -> std::cmp::Ordering {
+        // Float casts truncate toward zero and saturate outside i128, well
+        // beyond every possible i64/u64. Only ties need a fractional check.
+        i.cmp(&(f as i128))
+            .then_with(|| 0.0_f64.partial_cmp(&f.fract()).expect("finite JSON float"))
+    }
+
+    match (integer(a), integer(b)) {
+        (Some(x), Some(y)) => x.cmp(&y),
+        (Some(x), None) => mixed(x, b.as_f64().unwrap()),
+        (None, Some(y)) => mixed(y, a.as_f64().unwrap()).reverse(),
+        (None, None) => a
+            .as_f64()
+            .unwrap()
+            .partial_cmp(&b.as_f64().unwrap())
+            .unwrap(),
+    }
+}
+
 fn cmp_json_opt(a: Option<&Value>, b: Option<&Value>) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     match (a, b) {
-        (Some(Value::Number(x)), Some(Value::Number(y))) => x
-            .as_f64()
-            .unwrap_or(0.0)
-            .partial_cmp(&y.as_f64().unwrap_or(0.0))
-            .unwrap_or(Ordering::Equal),
+        (Some(Value::Number(x)), Some(Value::Number(y))) => cmp_numbers(x, y),
         (Some(Value::String(x)), Some(Value::String(y))) => x.cmp(y),
         (Some(x), Some(y)) => x.to_string().cmp(&y.to_string()),
         (None, None) => Ordering::Equal,
