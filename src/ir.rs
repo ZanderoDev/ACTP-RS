@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 pub const MAX_AST_DEPTH: usize = 16;
 pub const MAX_AST_NODES: usize = 128;
-pub const MAX_PLAN_STEPS: usize = 64;
+pub const MAX_PLAN_STEPS: usize = 32;
 pub const MAX_REGEX_PATTERN_CHARS: usize = 128;
 pub const MAX_REGEX_INPUT_CHARS: usize = 4096;
 pub const MAX_TEMPLATE_PLACEHOLDERS: usize = 32;
@@ -743,15 +743,11 @@ impl Parser {
         Ok(())
     }
 
-    fn skip_seps(&mut self) {
-        while matches!(self.peek(), Tok::Newline | Tok::Semi) {
-            self.next();
-        }
-    }
-
     fn parse_plan(&mut self) -> ACTPResult<Plan> {
         let mut steps = Vec::new();
-        self.skip_seps();
+        while matches!(self.peek(), Tok::Newline) {
+            self.next();
+        }
         while *self.peek() != Tok::Eof {
             if steps.len() >= MAX_PLAN_STEPS {
                 return Err(ACTPError::compile(
@@ -760,24 +756,22 @@ impl Parser {
                 ));
             }
             let stmt = self.parse_stmt()?;
+            if !matches!(self.peek(), Tok::Semi | Tok::Newline | Tok::Eof) {
+                return Err(ACTPError::compile("COMPILE_ERROR", "Missing statement separator."));
+            }
+            if matches!(self.peek(), Tok::Semi) {
+                self.next();
+            }
+            while matches!(self.peek(), Tok::Newline) {
+                self.next();
+            }
+            if matches!(stmt, Stmt::Return(_)) && *self.peek() != Tok::Eof {
+                return Err(ACTPError::compile("COMPILE_ERROR", "Return must be the final statement."));
+            }
             steps.push(stmt);
-            self.skip_seps();
         }
         if steps.is_empty() {
             return Err(ACTPError::compile("COMPILE_ERROR", "Empty ACTP-IR plan."));
-        }
-        // Universal ergonomics: if a plan ends with an assignment (either an implicit bare
-        // expression `_expr` or a named variable like `r = desktop.click(...)`), automatically
-        // return its value so plans never fail solely due to a missing trailing `return`.
-        if let Some(Stmt::Assign { name, .. }) = steps.last() {
-            if name == "_expr" {
-                if let Some(Stmt::Assign { expr, .. }) = steps.pop() {
-                    steps.push(Stmt::Return(expr));
-                }
-            } else {
-                let last_name = name.clone();
-                steps.push(Stmt::Return(Expr::Var(last_name)));
-            }
         }
         Ok(Plan { steps })
     }
@@ -798,10 +792,7 @@ impl Parser {
             }
             _ => {
                 let expr = self.parse_expr(1)?;
-                Ok(Stmt::Assign {
-                    name: "_expr".to_string(),
-                    expr,
-                })
+                Ok(Stmt::Return(expr))
             }
         }
     }

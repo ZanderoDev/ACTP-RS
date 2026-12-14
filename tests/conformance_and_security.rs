@@ -177,7 +177,9 @@ fn s05_dual_lattice_biba_integrity_and_confidentiality_output_gate() {
 
     // 3) Restricted -> direct return to unauthorized caller_principal blocked (Output Confidentiality Gate!)
     let r3 = b.run(r#"return vault.read()"#);
-    assert!(!r3.ok && r3.code.as_deref() == Some("IFC_CONFIDENTIALITY_BLOCK"));
+    assert!(!r3.ok && r3.code.as_deref() == Some("IFC_TERMINAL_CONFIDENTIALITY_BLOCK"));
+    assert_eq!(r3.stage.as_deref(), Some("runtime"));
+    assert!(r3.val.is_none() && r3.cap.is_none());
 }
 
 #[test]
@@ -582,6 +584,8 @@ fn c04_desktop_policy_slice_first_and_implicit_return() {
     assert_eq!(clicks.load(Ordering::SeqCst), 3);
 
     // 3. slice() + first() + Untrusted observation -> LowWrite GUI action succeeds
+    // This test inspects raw click arguments, which requires explicit host opt-in.
+    b.withhold_untrusted_output = false;
     let flow = b.run(
         r#"
 s = desktop.state()
@@ -592,6 +596,7 @@ desktop.click(element_index=nid, snapshot_id=sid)
 "#,
     );
     assert!(flow.ok, "expected observe->act flow ok, got: {:?}", flow.error);
+    assert_eq!(flow.control_plane_taint.as_deref(), Some("UNTRUSTED"));
     assert_eq!(flow.val.as_ref().unwrap()["args"]["element_index"], 2);
     assert_eq!(flow.val.as_ref().unwrap()["args"]["snapshot_id"], "snap-42");
 

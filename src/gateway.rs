@@ -2,7 +2,7 @@
 //! RFC 5869 HKDF-SHA256 KeyRing, Per-Harness Bearer Auth, Host/Origin Guards,
 //! Persistent SQLite Registry, Revision Delta Discovery, and Atomic Approval Queue.
 
-use crate::{ACTPBroker, IntegrityLevel, ReaderSet, RiskLevel, ToolSpec};
+use crate::ACTPBroker;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use hmac::{Hmac, Mac};
@@ -848,7 +848,14 @@ impl GatewayRegistry {
 
 // --- Dual-Era MCP JSON-RPC Engine & Loopback HTTP Server ---
 
+type NativeSession = (String, String, String);
+
+fn native_key(principal: &PrincipalContext) -> NativeSession {
+    (principal.principal_id.clone(), principal.harness_name.clone(), principal.token_id.clone())
+}
+
 pub struct GatewayState {
+    native: Mutex<BTreeMap<NativeSession, Arc<ACTPBroker>>>,
     pub home_dir: PathBuf,
     pub keyring: KeyRing,
     pub tokens: TokenManager,
@@ -862,7 +869,39 @@ impl GatewayState {
             keyring: KeyRing::load_or_init(home_dir)?,
             tokens: TokenManager::load_or_init(home_dir)?,
             registry: GatewayRegistry::open(home_dir)?,
+            native: Mutex::new(BTreeMap::new()),
         })
+    }
+
+    /// Install a host-configured tool set for one native client. Replacing the broker
+    /// starts a new session, so handles from the old one do not carry over.
+    pub fn install_native_broker(
+        &mut self, principal: &PrincipalContext, broker: ACTPBroker,
+    ) -> Result<(), String> {
+        if broker.caller_principal != principal.principal_id {
+            return Err("Native broker principal mismatch".into());
+        }
+        self.native.get_mut().unwrap().insert(native_key(principal), Arc::new(broker));
+        Ok(())
+    }
+
+    pub fn close_native_session(&mut self, principal: &PrincipalContext) {
+        self.native.get_mut().unwrap().remove(&native_key(principal));
+    }
+
+    fn native_broker(&self, principal: &PrincipalContext) -> Option<Arc<ACTPBroker>> {
+        let mut sessions = self.native.lock().unwrap();
+        let key = native_key(principal);
+        if let Some(broker) = sessions.get(&key) {
+            return Some(Arc::clone(broker));
+        }
+        // Do not evict a live session or lose references silently.
+        if sessions.len() >= 128 {
+            return None;
+        }
+        let broker = Arc::new(ACTPBroker::new(&principal.principal_id));
+        sessions.insert(key, Arc::clone(&broker));
+        Some(broker)
     }
 
     pub fn handle_jsonrpc(
@@ -1002,7 +1041,7 @@ impl GatewayState {
                             "result": {
                                 "_meta": {"io.modelcontextprotocol/protocolVersion": proto},
                                 "tools": [
-                                    {"name": "actp.find", "description": "Discover tools or registry deltas", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "since_rev": {"type": "integer"}}}},
+                                    {"name": "actp.find", "description": "Discover tools in the current broker", "inputSchema": {"type": "object", "properties": {"query": {"type": "string"}, "detail": {"enum":["catalog","compact","full"]}, "k": {"type":"integer","minimum":1,"maximum":100}}}},
                                     {"name": "actp.run", "description": "Execute ACTP-IR plan with Dual-Lattice IFC and CAS", "inputSchema": {"type": "object", "properties": {"plan": {"type": "string"}}, "required": ["plan"]}}
                                 ]
                             }
@@ -1028,46 +1067,39 @@ impl GatewayState {
             "tools/call" => {
                 let tname = params.and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("");
                 let targs = params.and_then(|p| p.get("arguments")).cloned().unwrap_or_else(|| json!({}));
-                if mode == "native" && tname == "actp.run" {
-                    let plan = targs.get("plan").and_then(Value::as_str).unwrap_or("");
-                    let mut broker = ACTPBroker::new(&principal.principal_id);
-                    broker.register_tool(ToolSpec::read_only(
-                        "logs.query",
-                        IntegrityLevel::Trusted,
-                        ReaderSet::Public,
-                        |_a| Ok(json!([{"id": 1, "svc": "auth", "level": "INFO"}])),
-                    ).with_risk(RiskLevel::ReadOnly));
-                    let out = broker.run(plan);
-                    let out_val = serde_json::to_value(&out).unwrap_or_else(|_| json!({"ok": false}));
-                    let is_err = !out_val.get("ok").and_then(Value::as_bool).unwrap_or(false);
-                    return (
-                        200,
-                        Some(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{"type": "text", "text": out_val.to_string()}],
-                                "structuredContent": out_val,
-                                "isError": is_err
-                            }
-                        })),
-                    );
-                }
-                if mode == "native" && tname == "actp.find" {
-                    let rev = self.registry.current_revision();
-                    let payload = json!({"registry_rev": rev, "tools": ["logs.query"]});
-                    return (
-                        200,
-                        Some(json!({
-                            "jsonrpc": "2.0",
-                            "id": id,
-                            "result": {
-                                "content": [{"type": "text", "text": payload.to_string()}],
-                                "structuredContent": payload,
-                                "isError": false
-                            }
-                        })),
-                    );
+                if mode == "native" && matches!(tname, "actp.run" | "actp.find") {
+                    if !principal.scopes.iter().any(|s| s == "mcp:native") {
+                        return (403, Some(jsonrpc_err(id, -32001, "Native scope required.")));
+                    }
+                    let Some(broker) = self.native_broker(principal) else {
+                        return (503, Some(jsonrpc_err(id, -32000, "Native session limit reached.")));
+                    };
+                    let (payload, is_error) = if tname == "actp.run" {
+                        let Some(plan) = targs.get("plan").and_then(Value::as_str) else {
+                            return (400, Some(jsonrpc_err(id, -32602, "Expected a string plan.")));
+                        };
+                        let out = broker.run(plan);
+                        (json!(&out), !out.ok)
+                    } else {
+                        let query = targs.get("query").map_or(Some("*"), Value::as_str);
+                        let detail = targs.get("detail").map_or(Some("compact"), Value::as_str);
+                        let k = targs.get("k").map_or(Some(10), Value::as_u64);
+                        let (Some(q), Some(d @ ("compact" | "catalog" | "full")), Some(limit @ 1..=100)) = (query, detail, k) else {
+                            return (400, Some(jsonrpc_err(id, -32602, "Invalid discovery arguments.")));
+                        };
+                        if targs.get("since_rev").is_some() || !targs.is_object() {
+                            return (400, Some(jsonrpc_err(id, -32602, "Expected a discovery query.")));
+                        }
+                        (broker.find(q, d, limit as usize), false)
+                    };
+                    return (200, Some(json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "content": [{"type": "text", "text": payload.to_string()}],
+                            "structuredContent": payload,
+                            "isError": is_error
+                        }
+                    })));
                 }
                 (400, Some(jsonrpc_err(id, -32602, &format!("Unknown tool: {tname}"))))
             }

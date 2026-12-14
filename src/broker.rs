@@ -1,3 +1,4 @@
+mod discovery;
 use crate::cas::{scrub_secrets, CASHeap, CasCollection, SQLiteCASBackend};
 use crate::error::{ACTPError, ACTPResult};
 use crate::ifc::{now_unix_secs, ApprovalToken, IFCLabel, IntegrityLevel, ReaderSet, RiskLevel};
@@ -7,7 +8,8 @@ use crate::ir::{
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -152,11 +154,25 @@ impl Default for RunOptions {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RunOutcome {
     pub ok: bool,
     pub cap: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub val: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_caps: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_effects: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_plane_taint: Option<String>,
+
     pub code: Option<String>,
     pub error: Option<String>,
     pub failed_step_index: Option<usize>,
@@ -211,7 +227,9 @@ pub struct ACTPBroker {
     /// into LowWrite interactive tools while still blocking Untrusted -> HighRisk sinks.
     /// Default: false (strict Biba blocking both LowWrite and HighRisk).
     pub allow_untrusted_low_write: bool,
+    /// Raw untrusted output requires an explicit opt-in and taints the session.
     pub withhold_untrusted_output: bool,
+    control_tainted: AtomicBool,
     tools: HashMap<String, ToolSpec>,
     heap: Mutex<CASHeap>,
     idem: Mutex<IdemStore>,
@@ -278,7 +296,8 @@ impl ACTPBroker {
             idempotency_ttl_secs: 3600,
             idempotency_require_scope: false,
             allow_untrusted_low_write: false,
-            withhold_untrusted_output: false,
+            withhold_untrusted_output: true,
+            control_tainted: AtomicBool::new(false),
             tools: HashMap::new(),
             heap: Mutex::new(heap),
             idem: Mutex::new(IdemStore::new()),
@@ -530,9 +549,9 @@ impl ACTPBroker {
                     code: Some(e.code),
                     error: Some(e.message),
                     failed_step_index: None,
-                    rolled_back: Vec::new(),
-                    content_withheld: false,
-                reg: None,
+                    stage: Some("preflight".into()),
+                    side_effects: Some(0),
+                    ..Default::default()
                 }
             }
         };
@@ -548,9 +567,9 @@ impl ACTPBroker {
                 code: Some(e.code),
                 error: Some(e.message),
                 failed_step_index: None,
-                rolled_back: Vec::new(),
-                    content_withheld: false,
-                reg: None,
+                stage: Some("preflight".into()),
+                side_effects: Some(0),
+                ..Default::default()
             };
         }
 
@@ -570,8 +589,8 @@ impl ACTPBroker {
                     error: Some(format!("Plan execution exceeded {:?} timeout.", self.plan_timeout)),
                     failed_step_index: Some(step_idx),
                     rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                    stage: Some("runtime".into()),
+                    ..Default::default()
                 };
             }
 
@@ -602,8 +621,8 @@ impl ACTPBroker {
                                     error: Some(e.message),
                                     failed_step_index: None, // Redacted to prevent error-oracle leakage
                                     rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                    stage: Some("runtime".into()),
+                                    ..Default::default()
                                 };
                             }
                             return RunOutcome {
@@ -614,8 +633,8 @@ impl ACTPBroker {
                                 error: Some(e.message),
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                stage: Some("runtime".into()),
+                                ..Default::default()
                             };
                         }
                     }
@@ -639,15 +658,15 @@ impl ACTPBroker {
                                     ok: false,
                                     cap: None,
                                     val: None,
-                                    code: Some("IFC_CONFIDENTIALITY_BLOCK".to_string()),
+                                    code: Some("IFC_TERMINAL_CONFIDENTIALITY_BLOCK".to_string()),
                                     error: Some(format!(
                                         "Caller '{}' is not authorized to read restricted output.",
                                         self.caller_principal
                                     )),
                                     failed_step_index: Some(step_idx),
                                     rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                    stage: Some("runtime".into()),
+                                    ..Default::default()
                                 };
                             }
                             // Enforce max_rows even on direct return without pipe
@@ -666,8 +685,8 @@ impl ACTPBroker {
                                         )),
                                         failed_step_index: Some(step_idx),
                                         rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                        stage: Some("runtime".into()),
+                                        ..Default::default()
                                     };
                                 }
                             }
@@ -683,23 +702,29 @@ impl ACTPBroker {
                                         error: Some(e.message),
                                         failed_step_index: Some(step_idx),
                                         rolled_back: rb,
-                                        content_withheld: false,
-                                        reg: None,
+                                        stage: Some("runtime".into()),
+                                        ..Default::default()
                                     };
                                 }
                             };
-                            let scrubbed = scrub_secrets(&val, &self.vault_secrets);
-                            let withheld = self.withhold_untrusted_output && lbl.integrity == IntegrityLevel::Untrusted;
+                            let untrusted = lbl.integrity == IntegrityLevel::Untrusted;
+                            if untrusted && self.withhold_untrusted_output {
+                                let fp = withheld_fingerprint(&cap, &val, &lbl.readers);
+                                return RunOutcome {
+                                    ok: true, cap: Some(cap), content_withheld: true,
+                                    mode: Some("ref".into()), fp: Some(fp), reg: reg_alias,
+                                    ..Default::default()
+                                };
+                            }
+                            if untrusted {
+                                self.control_tainted.store(true, Ordering::SeqCst);
+                            }
                             return RunOutcome {
-                                ok: true,
-                                cap: Some(cap),
-                                val: if withheld { None } else { Some(scrubbed) },
-                                code: None,
-                                error: None,
-                                failed_step_index: None,
-                                rolled_back: Vec::new(),
-                                content_withheld: withheld,
-                                reg: reg_alias,
+                                ok: true, cap: Some(cap), reg: reg_alias,
+                                val: Some(scrub_secrets(&val, &self.vault_secrets)),
+                                mode: untrusted.then(|| "raw_tainted_return".into()),
+                                control_plane_taint: untrusted.then(|| "UNTRUSTED".into()),
+                                ..Default::default()
                             };
                         }
                         Err(e) => {
@@ -713,8 +738,8 @@ impl ACTPBroker {
                                     error: Some(e.message),
                                     failed_step_index: None,
                                     rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                    stage: Some("runtime".into()),
+                                    ..Default::default()
                                 };
                             }
                             return RunOutcome {
@@ -725,8 +750,8 @@ impl ACTPBroker {
                                 error: Some(e.message),
                                 failed_step_index: Some(step_idx),
                                 rolled_back: rb,
-                                content_withheld: false,
-                reg: None,
+                                stage: Some("runtime".into()),
+                                ..Default::default()
                             };
                         }
                     }
@@ -734,17 +759,12 @@ impl ACTPBroker {
             }
         }
 
-        RunOutcome {
-            ok: false,
-            cap: None,
-            val: None,
-            code: Some("COMPILE_ERROR".to_string()),
-            error: Some("Plan did not end with a return statement.".to_string()),
-            failed_step_index: None,
-            rolled_back: Vec::new(),
-                    content_withheld: false,
-                reg: None,
-        }
+        // A named final assignment publishes only readable capabilities.
+        let completed_caps = env_vals.into_iter()
+            .filter(|(_, (_, _, label))| label.readers.allows(&self.caller_principal))
+            .map(|(name, (handle, _, _))| (name, handle))
+            .collect();
+        RunOutcome { ok: true, completed_caps: Some(completed_caps), ..Default::default() }
     }
 
     fn rollback_saga(&self, saga_log: &mut Vec<(String, Value, ToolHandler)>) -> Vec<String> {
@@ -816,6 +836,7 @@ impl ACTPBroker {
                 // - HighRisk requires Trusted (blocks Untrusted AND SanitizedStructural to stop Within-Schema Value Poisoning)
                 let guard_eligible = spec.risk == RiskLevel::HighRisk
                     && !spec.value_guards.is_empty()
+                    && !self.control_tainted.load(Ordering::SeqCst)
                     && pc.integrity == IntegrityLevel::Trusted
                     && combined.integrity == IntegrityLevel::SanitizedStructural;
                 let integrity_violation = match spec.risk {
@@ -843,7 +864,9 @@ impl ACTPBroker {
                     ));
                 }
                 // HighRisk tools require valid single-use cryptographic ApprovalToken unless authorized by broker-side ValueGuards
-                if spec.risk == RiskLevel::HighRisk && !( !spec.value_guards.is_empty() && pc.integrity == IntegrityLevel::Trusted && combined.integrity != IntegrityLevel::Untrusted ) {
+                if spec.risk == RiskLevel::HighRisk && (self.control_tainted.load(Ordering::SeqCst)
+                    || spec.value_guards.is_empty() || pc.integrity != IntegrityLevel::Trusted
+                    || combined.integrity == IntegrityLevel::Untrusted) {
                     let used = self.used_nonces.lock().unwrap();
                     let found = tokens.iter().find(|t| {
                         !used.contains(&t.nonce)
@@ -1516,6 +1539,13 @@ impl ACTPBroker {
         regex_chars_scanned: &mut usize,
         start: Instant,
     ) -> ACTPResult<(Value, IFCLabel)> {
+        if matches!(op, PipeOp::Count) {
+            match &in_val {
+                Value::Object(m) => return Ok((json!(m.len()), in_lbl)),
+                Value::String(text) => return Ok((json!(line_count(text)), in_lbl)),
+                _ => {}
+            }
+        }
         if let PipeOp::Select(fields) = op {
             if let Value::Object(map) = in_val {
                 let mut nm = Map::new();
@@ -1873,11 +1903,11 @@ fn eval_pred(
                 None => return Ok(matches!(op, CmpOp::Ne | CmpOp::NotIn)),
             };
             match op {
-                CmpOp::Eq => Ok(lhs == value),
-                CmpOp::Ne => Ok(lhs != value),
+                CmpOp::Eq => Ok(filter_equal(lhs, value)),
+                CmpOp::Ne => Ok(!filter_equal(lhs, value)),
                 CmpOp::In => {
                     if let Value::Array(arr) = value {
-                        Ok(arr.contains(lhs))
+                        Ok(arr.iter().any(|item| filter_equal(lhs, item)))
                     } else if let (Value::String(a), Value::String(b)) = (lhs, value) {
                         Ok(b.contains(a.as_str()))
                     } else {
@@ -1886,7 +1916,7 @@ fn eval_pred(
                 }
                 CmpOp::NotIn => {
                     if let Value::Array(arr) = value {
-                        Ok(!arr.contains(lhs))
+                        Ok(!arr.iter().any(|item| filter_equal(lhs, item)))
                     } else if let (Value::String(a), Value::String(b)) = (lhs, value) {
                         Ok(!b.contains(a.as_str()))
                     } else {
@@ -1914,6 +1944,45 @@ fn eval_pred(
 }
 
 /// Compare stored JSON numbers without rounding 64-bit integers through f64.
+// Python str.splitlines() handles CRLF as a single boundary and omits a trailing empty row.
+fn line_count(text: &str) -> usize {
+    let mut lines = 0;
+    let mut chars = text.chars().peekable();
+    let mut trailing = false;
+    while let Some(c) = chars.next() {
+        trailing = matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c'..='\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}');
+        if trailing {
+            if c == '\r' && chars.peek() == Some(&'\n') { chars.next(); }
+            lines += 1;
+        }
+    }
+    lines + usize::from(!text.is_empty() && !trailing)
+}
+
+fn withheld_fingerprint(cap: &str, value: &Value, readers: &ReaderSet) -> Value {
+    let (kind, meta) = match value {
+        Value::Array(a) if a.first().is_some_and(Value::is_object) =>
+            ("table", json!({"rows": a.len(), "col_count": a[0].as_object().unwrap().len()})),
+        Value::Array(a) => ("list", json!({"length": a.len()})),
+        Value::Object(m) => ("dict", json!({"key_count": m.len()})),
+        Value::String(s) => ("text", json!({"lines": line_count(s)})),
+        _ => ("scalar", json!({})),
+    };
+    let readers = match readers {
+        ReaderSet::Public => json!(["*"]),
+        ReaderSet::Restricted(ids) => json!(ids),
+    };
+    json!({"cap": cap, "type": kind, "meta": meta, "integrity": "UNTRUSTED",
+           "readers": readers, "content_withheld": true})
+}
+
+fn filter_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => cmp_numbers(x, y).is_eq(),
+        _ => a == b,
+    }
+}
+
 fn cmp_numbers(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::Ordering {
     fn integer(n: &serde_json::Number) -> Option<i128> {
         n.as_i64()
